@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Whack-a-Mole Minigame</title>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #222;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            color: #fff;
+            font-family: Arial, sans-serif;
+        }
+
+        #game-container {
+            width: 1280px;
+            height: 720px;
+        }
+
+        /* Using the same fonts if available, otherwise fallback */
+        @font-face {
+            font-family: 'CollegiateHeavyOutline';
+            src: url('Collegiateheavyoutline.ttf') format('truetype');
+        }
+
+        @font-face {
+            font-family: 'KIDZONE';
+            src: url('Kidszone.otf') format('opentype');
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="game-container"></div>
+
+    <script>
+        const config = {
+            type: Phaser.AUTO,
+            width: 1280,
+            height: 720,
+            parent: 'game-container',
+            backgroundColor: '#5C4033', // Muddy brown background
+            physics: {
+                default: 'arcade',
+                arcade: {
+                    debug: false
+                }
+            },
+            scene: {
+                preload: preload,
+                create: create,
+                update: update
+            }
+        };
+
+        const game = new Phaser.Game(config);
+
+        // Game Variables
+        let score = 0;
+        let scoreText;
+        let timerText;
+        let timeLeft = 60;
+        let timerEvent;
+        let isGameOver = false;
+        let moles;
+        let holes = [];
+        const holePositions = [
+            { x: 340, y: 250 }, { x: 640, y: 250 }, { x: 940, y: 250 },
+            { x: 340, y: 450 }, { x: 640, y: 450 }, { x: 940, y: 450 },
+            { x: 340, y: 650 }, { x: 640, y: 650 }, { x: 940, y: 650 }
+        ];
+        let activeMoles = []; // Track occupancy
+
+        let cursorSprite;
+
+        function preload() {
+            this.load.image('flyswatter', 'flyswatter.png');
+        }
+
+        function create() {
+            // 1. Background
+            // Create a grassy field texture
+            if (!this.textures.exists('grass')) {
+                const gfx = this.make.graphics();
+                gfx.fillStyle(0x7cfc00); // Lawn Green
+                gfx.fillRect(0, 0, 1280, 720);
+                gfx.generateTexture('grass', 1280, 720);
+                gfx.destroy();
+            }
+            this.add.image(640, 360, 'grass');
+
+            // 2. Generate Assets (Procedural for now)
+            // Hole Texture
+            if (!this.textures.exists('hole')) {
+                const gfx = this.make.graphics();
+                gfx.fillStyle(0x000000, 0.5);
+                gfx.fillEllipse(75, 40, 150, 80);
+                gfx.generateTexture('hole', 150, 80);
+                gfx.destroy();
+            }
+
+            // Mole Texture
+            if (!this.textures.exists('mole')) {
+                const gfx = this.make.graphics();
+                gfx.fillStyle(0x8B4513); // SaddleBrown
+                gfx.fillRoundedRect(0, 0, 100, 120, 40);
+                // Eyes
+                gfx.fillStyle(0x000000);
+                gfx.fillCircle(30, 40, 5);
+                gfx.fillCircle(70, 40, 5);
+                // Nose
+                gfx.fillStyle(0xffaabb);
+                gfx.fillCircle(50, 60, 10);
+
+                gfx.generateTexture('mole', 100, 120);
+                gfx.destroy();
+            }
+
+            // Hammer Cursor? (Optional, just use pointer for now)
+
+            // 3. Draw Holes
+            holePositions.forEach(pos => {
+                this.add.image(pos.x, pos.y, 'hole');
+            });
+
+            // 4. Moles Group
+            moles = this.add.group();
+
+            // Custom Cursor
+            this.input.setDefaultCursor('none');
+            cursorSprite = this.add.image(0, 0, 'flyswatter').setDepth(1000).setScale(0.5);
+
+            this.input.on('pointermove', function (pointer) {
+                cursorSprite.setPosition(pointer.x, pointer.y);
+            });
+
+            this.input.on('pointerdown', function () {
+                this.tweens.add({
+                    targets: cursorSprite,
+                    angle: -30,
+                    duration: 50,
+                    yoyo: true
+                });
+            }, this);
+
+            // 5. UI
+            // Score
+            scoreText = this.add.text(50, 50, 'Score: 0', {
+                fontSize: '48px',
+                fontFamily: 'Arial Black',
+                fill: '#ffffff',
+                stroke: '#000000',
+                strokeThickness: 6
+            });
+
+            // Timer
+            timerText = this.add.text(1230, 50, 'Time: 60', {
+                fontSize: '48px',
+                fontFamily: 'Arial Black',
+                fill: '#ffffff',
+                stroke: '#000000',
+                strokeThickness: 6
+            }).setOrigin(1, 0); // Align Right
+
+            // 6. Game Logic
+            // Timer Event
+            timerEvent = this.time.addEvent({
+                delay: 1000,
+                callback: onTimerTick,
+                callbackScope: this,
+                loop: true
+            });
+
+            // Mole Spawner
+            this.time.addEvent({
+                delay: 800, // Spawn every 0.8 seconds
+                callback: trySpawnMole,
+                callbackScope: this,
+                loop: true
+            });
+        }
+
+        function update() {
+            // Nothing needed here for basic logic
+        }
+
+        function onTimerTick() {
+            if (isGameOver) return;
+
+            timeLeft--;
+            timerText.setText('Time: ' + timeLeft);
+
+            if (timeLeft <= 0) {
+                endGame();
+            }
+        }
+
+        function trySpawnMole() {
+            if (isGameOver) return;
+
+            // Pick random hole
+            const index = Phaser.Math.Between(0, holePositions.length - 1);
+
+            // Check if occupied
+            if (activeMoles.includes(index)) return;
+
+            spawnMole.call(this, index);
+        }
+
+        function spawnMole(index) {
+            const pos = holePositions[index];
+
+            // Create Mole (start slightly lower to mask it, then tween up)
+            // Actually, simple "pop up" logic:
+            // Create mole at position, set Scale to 0, Tween scale to 1?
+            // Or masked? Let's do simple Scale Y for "popping" effect from bottom
+
+            const mole = this.add.sprite(pos.x, pos.y - 20, 'mole');
+            mole.setInteractive();
+            mole.input.hitArea.setTo(-20, -20, 140, 160); // Increase Hit Area
+            mole.setOrigin(0.5, 1); // Anchor at bottom center
+            mole.setScale(1, 0); // Start flattened
+
+            activeMoles.push(index);
+
+            // Pop Up
+            this.tweens.add({
+                targets: mole,
+                scaleY: 1,
+                duration: 200,
+                ease: 'Back.easeOut',
+                onComplete: () => {
+                    // Wait then Pop Down
+                    this.time.addEvent({
+                        delay: Phaser.Math.Between(500, 1500), // Random stay duration
+                        callback: () => {
+                            if (!mole.active) return; // Already whacked
+
+                            this.tweens.add({
+                                targets: mole,
+                                scaleY: 0,
+                                duration: 200,
+                                ease: 'Back.easeIn',
+                                onComplete: () => {
+                                    mole.destroy();
+                                    const idx = activeMoles.indexOf(index);
+                                    if (idx > -1) activeMoles.splice(idx, 1);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+
+            // Whack Interaction
+            mole.on('pointerdown', () => {
+                if (isGameOver) return;
+
+                // Score
+                score += 10;
+                scoreText.setText('Score: ' + score);
+
+                // Visual Feedback
+                mole.setTint(0xff0000);
+                mole.removeInteractive(); // Prevent double clicks
+
+                // Whack Animation (Squash and fade)
+                this.tweens.killTweensOf(mole); // Stop existing tweens
+                this.tweens.add({
+                    targets: mole,
+                    scaleY: 0.5,
+                    scaleX: 1.2,
+                    alpha: 0,
+                    duration: 100,
+                    onComplete: () => {
+                        mole.destroy();
+                        const idx = activeMoles.indexOf(index);
+                        if (idx > -1) activeMoles.splice(idx, 1);
+                    }
+                });
+            });
+        }
+
+        function endGame() {
+            isGameOver = true;
+
+            // Stop spawners
+            // (Logic checks isGameOver flag, so effective enough)
+
+            // Show Game Over Text
+            const goText = game.scene.scenes[0].add.text(640, 360, 'GAME OVER\nFinal Score: ' + score, {
+                fontSize: '64px',
+                fontFamily: 'Arial Black',
+                fill: '#ffff00',
+                stroke: '#000',
+                strokeThickness: 8,
+                align: 'center'
+            }).setOrigin(0.5);
+
+            // Restart Button
+            const restartBtn = game.scene.scenes[0].add.text(640, 500, 'Click to Restart', {
+                fontSize: '32px',
+                fontFamily: 'Arial',
+                fill: '#fff'
+            }).setOrigin(0.5).setInteractive();
+
+            restartBtn.on('pointerdown', () => {
+                location.reload();
+            });
+        }
+    </script>
+
+</body>
+
+</html>

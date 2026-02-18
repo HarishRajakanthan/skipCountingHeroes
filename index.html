@@ -1,0 +1,2746 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Skip Counting Heroes</title>
+    <link rel="manifest" href="manifest.json">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="SC Heroes">
+    <link rel="apple-touch-icon" href="themehero1.png">
+    <script src="phaser.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #222;
+            overflow: hidden;
+        }
+
+        #game-container {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        @font-face {
+            font-family: 'CollegiateHeavyOutline';
+            src: url('Collegiateheavyoutline.ttf') format('truetype');
+        }
+
+        @font-face {
+            font-family: 'KIDZONE';
+            src: url('Kidszone.otf') format('opentype');
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="game-container"></div>
+
+    <div style="font-family: 'KIDZONE'; opacity: 0; position: absolute; pointer-events: none;">
+        Font Preload
+    </div>
+
+    <script>
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', function () {
+                navigator.serviceWorker.register('./sw.js').then(function (registration) {
+                    console.log('ServiceWorker registration successful with scope: ', registration.scope);
+                }, function (err) {
+                    console.log('ServiceWorker registration failed: ', err);
+                });
+            });
+        }
+
+        // --- GLOBAL STATE ---
+        const gameState = {
+            skipCount: 1,      // Selected Theme (1-5)
+            difficulty: 1,     // Selected Difficulty
+            currentNumber: 0,  // Current math progress
+            isReverse: false,  // Forward or Reverse counting
+            heroColor: 0x00ff00,
+            score: 0,
+            mistakes: 0,
+            startTime: 0,
+            endTime: 0
+        };
+
+        // --- HIGH SCORE MANAGER ---
+        const HighScoreManager = {
+            getKey: (skip, diff, reverse) => `sc_score_${skip}_${diff}_${reverse ? 'R' : 'F'}`,
+
+            saveScore: (skip, diff, reverse, time, mistakes) => {
+                const key = HighScoreManager.getKey(skip, diff, reverse);
+                // Calculate Score: Base 10000 - (Time * 10) - (Mistakes * 100)
+                let scoreCalc = 10000 - (time * 10) - (mistakes * 100);
+                if (scoreCalc < 0) scoreCalc = 0;
+
+                const newEntry = { score: scoreCalc, time: time, mistakes: mistakes, date: new Date().toLocaleDateString() };
+
+                const existing = localStorage.getItem(key);
+                let shouldSave = true;
+                if (existing) {
+                    const parsed = JSON.parse(existing);
+                    if (parsed.score > scoreCalc) shouldSave = false;
+                }
+
+                if (shouldSave) {
+                    localStorage.setItem(key, JSON.stringify(newEntry));
+                }
+                return scoreCalc;
+            },
+
+            getScore: (skip, diff, reverse) => {
+                const key = HighScoreManager.getKey(skip, diff, reverse);
+                const existing = localStorage.getItem(key);
+                return existing ? JSON.parse(existing) : null;
+            }
+        };
+
+        // *** ADD FONT LOADING CHECK ***
+        // Wait for fonts to load before starting Phaser
+        document.fonts.ready.then(() => {
+            console.log('Fonts loaded!');
+            console.log('Available fonts:', Array.from(document.fonts).map(f => f.family));
+
+            // Start the game after fonts are loaded
+            const game = new Phaser.Game(config);
+        });
+
+        // --- PROGRESSION MANAGER ---
+        const ProgressionManager = {
+            // Helper to convert level info to unique ID (1-50)
+            getLevelID: (s, r, d) => {
+                // (Skip-1)*10 + (Reverse?5:0) + Difficulty
+                return (s - 1) * 10 + (r ? 5 : 0) + d;
+            },
+            getMaxUnlockedID: () => {
+                const val = localStorage.getItem('sch_max_unlocked_id');
+                return val ? parseInt(val) : 1; // Default: 1 (Skip 1, Fwd, Diff 1)
+            },
+            unlockNext: (s, r, d) => {
+                const currentID = ProgressionManager.getLevelID(s, r, d);
+                const maxID = ProgressionManager.getMaxUnlockedID();
+                // If we just beat the current max level, unlock the next one
+                if (currentID >= maxID) {
+                    localStorage.setItem('sch_max_unlocked_id', currentID + 1);
+                }
+            },
+            isUnlocked: (s, r, d) => {
+                const id = ProgressionManager.getLevelID(s, r, d);
+                return id <= ProgressionManager.getMaxUnlockedID();
+            }
+        };
+
+        // --- HERO CONFIGURATION ---
+        const heroConfig = {
+            1: { frameWidth: 139, frameHeight: 201 },
+            2: { frameWidth: 115, frameHeight: 140 },
+            3: { frameWidth: 145, frameHeight: 130 }, // Values from 1 (placeholder)
+            4: { frameWidth: 140, frameHeight: 139 },
+            5: { frameWidth: 100, frameHeight: 140 }
+        };
+
+        // --- THEME LAYOUT CONFIGURATION ---
+        // Dynamic platform placement, hero landing distance, and physics body sizing
+        const themeLayoutConfig = {
+            1: { platformGap: 250, platformY: 600, heroYOffset: 95, bodyW: 100, bodyH: 120, bodyOffX: 20, bodyOffY: 40 }, // Jungle (139x201)
+            2: { platformGap: 250, platformY: 620, heroYOffset: 70, bodyW: 70, bodyH: 100, bodyOffX: 22, bodyOffY: 20 },  // Ice (115x140) - Adjusted for smaller sprite
+            3: { platformGap: 250, platformY: 620, heroYOffset: 90, bodyW: 110, bodyH: 80, bodyOffX: 20, bodyOffY: 10 }, // Desert - Low Spawn Check
+            4: { platformGap: 250, platformY: 620, heroYOffset: 110, bodyW: 100, bodyH: 100, bodyOffX: 20, bodyOffY: 20 }, // Space
+            5: { platformGap: 250, platformY: 620, heroYOffset: 75, bodyW: 100, bodyH: 70, bodyOffX: 20, bodyOffY: 30 }  // Volcano
+        };
+
+        // --- SCENE 1: BOOT & ASSET GENERATION ---
+        class BootScene extends Phaser.Scene {
+            constructor() { super({ key: 'BootScene' }); }
+
+            preload() {
+                this.add.text(640, 360, 'Loading Assets...', { fontSize: '24px', fill: '#fff', fontFamily: 'Arial Black' }).setOrigin(0.5);
+
+                // --- LOAD YOUR ASSETS HERE ---
+                this.load.image('menuAsset', 'menuasset.png');
+                this.load.image('mainMenuBg', 'main-menu.png');
+                this.load.image('themeBg', 'themebg.png'); // Common theme select bg
+                this.load.image('themeBg', 'themebg.png'); // Common theme select bg
+                this.load.image('gameSceneMenu', 'gamescenemenu.png'); // Menu Background
+                this.load.image('timeStone', 'timestone.png'); // Timer Background
+
+                // Load Theme-Specific Assets (1-5)
+                for (let i = 1; i <= 5; i++) {
+                    const cfg = heroConfig[i] || heroConfig[1];
+                    this.load.spritesheet(`hero${i}`, `herosprite${i}.png`, {
+                        frameWidth: cfg.frameWidth,
+                        frameHeight: cfg.frameHeight
+                    });
+                    this.load.image(`bg${i}`, `themebg${i}.png`);
+                    this.load.image(`platform${i}`, `platform${i}.png`);
+                    // Ensure the file exists or handle error, for now assuming naming convention holds
+                    this.load.video(`wrongVideo${i}`, `wronganswervideo${i}.mp4`);
+                    this.load.image(`platform${i}`, `platform${i}.png`);
+                    // Ensure the file exists or handle error, for now assuming naming convention holds
+                    this.load.video(`wrongVideo${i}`, `wronganswervideo${i}.mp4`);
+                    this.load.image(`themehero${i}`, `themehero${i}.png`); // Keep this for preview
+                }
+
+                // Level Up Popups
+                this.load.image('levelup1', 'levelup1.png');
+                this.load.image('levelup2', 'levelup2.png');
+                this.load.image('closeBtn', 'close.png');
+
+                // NEW MINI GAME ASSETS
+                this.load.image('ghostbg', 'ghostbg.jpg');
+                this.load.image('ghosthero', 'ghosthero.png');
+                this.load.image('ghost', 'ghost.png');
+                this.load.image('basket', 'basket.png');
+                this.load.image('balloonbg', 'balloonbg.png');
+                this.load.image('paperpin', 'paperpin.png');
+                this.load.image('starbg', 'starbg.png');
+                this.load.image('hsbg', 'hsbg.png'); // High Score Background
+
+                // Boss Battle Assets
+                this.load.image('bosshero', 'bosshero.png');
+                this.load.image('bossvillain', 'bossvillain.png');
+                this.load.image('knife', 'knife.png');
+                this.load.image('bossbattle', 'bossbattle.jpg');
+
+                // FISHING GAME ASSETS
+                this.load.image('fishingbg', 'fishing/fishingbg.png');
+                this.load.image('boat', 'fishing/boat (1).png');
+                this.load.image('flyswatter', 'flyswatter.png');
+                for (let i = 1; i <= 5; i++) {
+                    this.load.image(`l2rfish${i}`, `fishing/l2rfish${i}.png`);
+                    this.load.image(`r2lfish${i}`, `fishing/r2lfish${i}.png`);
+                }
+
+                // CAR GAME ASSETS
+                // CAR GAME ASSETS
+                for (let i = 1; i <= 5; i++) {
+                    this.load.image(`car${i}`, `car${i}.png`);
+                }
+                this.load.image('obstacle1', 'obstacle1.png');
+                this.load.image('obstacle2', 'obstacle2.png');
+                this.load.image('road', 'road.png');
+
+                // WHACK A MOLE ASSETS
+                this.load.image('grassland', 'grassland.png');
+                this.load.image('molehole', 'molehole.png');
+                this.load.image('mole', 'mole.png');
+
+                // --- AUDIO ASSETS (MAIN GAME) ---
+                this.load.audio('maintheme', 'audio/maintheme.mp3');
+                this.load.audio('menuselect', 'audio/menuselect.mp3');
+                this.load.audio('menuclick', 'audio/menuclick.mp3');
+                this.load.audio('mudjump', 'audio/mudjump.mp3');
+                this.load.audio('congratulations', 'audio/congratulations.mp3');
+                this.load.audio('applause', 'audio/applause.mp3');
+                this.load.audio('crowdCheering', 'audio/crowdCheering.mp3');
+
+                for (let i = 1; i <= 5; i++) {
+                    this.load.audio(`theme${i}_bgm`, `audio/theme${i}.mp3`);
+                    this.load.audio(`jump${i}`, `audio/jump${i}.mp3`);
+                }
+
+                // --- AUDIO ASSETS (MINIGAMES) ---
+                this.load.audio('baloonpop', 'audio/minigames/baloonpop.mp3');
+                this.load.audio('baloonbgm', 'audio/minigames/baloons.mp3');
+                this.load.audio('plusone', 'audio/minigames/plusone.wav');
+                this.load.audio('carcrash', 'audio/minigames/carcrash.mp3');
+                this.load.audio('carrace', 'audio/minigames/carrace.mp3');
+                this.load.audio('fighttheme', 'audio/minigames/fighttheme.mp3');
+                this.load.audio('knifehit', 'audio/minigames/knifehit.mp3');
+                this.load.audio('knifethrow', 'audio/minigames/knifethrow.mp3');
+                this.load.audio('ghostbgm', 'audio/minigames/ghost.mp3');
+                this.load.audio('oceanwaves', 'audio/minigames/oceanwaves.mp3');
+                this.load.audio('starrynight', 'audio/minigames/starrynight.mp3');
+                this.load.audio('flyswat', 'audio/minigames/flyswat.mp3');
+            }
+
+            create() {
+                // --- GENERATE PLACEHOLDERS FOR THINGS YOU DON'T HAVE IMAGES FOR YET ---
+
+                // Villain (Keep red box for now)
+                if (!this.textures.exists('villain')) {
+                    const villainGfx = this.make.graphics().fillStyle(0xff0000).fillRect(0, 0, 40, 40);
+                    villainGfx.generateTexture('villain', 40, 40);
+                }
+
+                // Platform (Muddy Oval) - HANDLED BY IMAGE LOAD NOW
+                /*
+                if (!this.textures.exists('platform')) {
+                    const platGfx = this.make.graphics();
+                    platGfx.fillStyle(0x5C4033); // Muddy Brown
+                    // fillEllipse(x, y, radiusX, radiusY) - center at 90, 15
+                    platGfx.fillEllipse(90, 15, 90, 15);
+                    platGfx.generateTexture('platform', 180, 30);
+                    platGfx.destroy();
+                }
+                */
+
+                // Particle (Confetti)
+                // Particle (Confetti Shapes)
+                if (!this.textures.exists('confetti_rect')) {
+                    const rect = this.make.graphics().fillStyle(0xffffff).fillRect(0, 0, 10, 10);
+                    rect.generateTexture('confetti_rect', 10, 10);
+                    rect.destroy();
+                }
+                if (!this.textures.exists('confetti_circle')) {
+                    const circ = this.make.graphics().fillStyle(0xffffff).fillCircle(5, 5, 5);
+                    circ.generateTexture('confetti_circle', 10, 10);
+                    circ.destroy();
+                }
+
+                if (!this.textures.exists('bgPattern')) {
+                    const bgGfx = this.make.graphics().fillStyle(0x222222).fillRect(0, 0, 32, 32).lineStyle(2, 0x333333).strokeRect(0, 0, 32, 32);
+                    bgGfx.generateTexture('bgPattern', 32, 32);
+                    bgGfx.destroy();
+                }
+
+                // --- GENERATE MISSING MINI-GAME ASSETS (Fallback) ---
+                if (!this.textures.exists('balloonpop')) {
+                    const gfx = this.make.graphics().fillStyle(0x87CEEB).fillRect(0, 0, 1280, 720);
+                    gfx.generateTexture('balloonpop', 1280, 720); gfx.destroy();
+                }
+                if (!this.textures.exists('starcollector')) {
+                    const gfx = this.make.graphics().fillStyle(0x000033).fillRect(0, 0, 1280, 720);
+                    gfx.generateTexture('starcollector', 1280, 720); gfx.destroy();
+                }
+                if (!this.textures.exists('basket')) {
+                    const gfx = this.make.graphics().fillStyle(0x8B4513).fillRect(0, 0, 100, 60);
+                    gfx.generateTexture('basket', 100, 60); gfx.destroy();
+                }
+                if (!this.textures.exists('ghost')) {
+                    const gfx = this.make.graphics().fillStyle(0xffffff).fillCircle(30, 30, 30);
+                    gfx.generateTexture('ghost', 60, 60); gfx.destroy();
+                }
+                if (!this.textures.exists('ghosthero')) {
+                    const gfx = this.make.graphics().fillStyle(0x00ff00).fillRect(0, 0, 40, 40);
+                    gfx.generateTexture('ghosthero', 40, 40); gfx.destroy();
+                }
+                if (!this.textures.exists('balloon_small')) {
+                    const gfx = this.make.graphics();
+                    // Balloon Shape - Glossy Effect (Layered Circles)
+                    // Base Red
+                    gfx.fillStyle(0xff0000);
+                    gfx.fillEllipse(30, 30, 48, 63); // Increased again
+                    // Shine
+                    gfx.fillStyle(0xffaabb, 0.6);
+                    gfx.fillEllipse(22, 22, 16, 24);
+
+                    // String
+                    gfx.lineStyle(2, 0xffffff);
+                    gfx.beginPath(); gfx.moveTo(30, 62); gfx.lineTo(30, 85); gfx.strokePath();
+                    gfx.generateTexture('balloon_small', 60, 90); gfx.destroy();
+                }
+                if (!this.textures.exists('balloon_big')) {
+                    const gfx = this.make.graphics();
+                    // Balloon Shape
+                    // Base Blue
+                    gfx.fillStyle(0x0000ff);
+                    gfx.fillEllipse(62, 62, 94, 125); // Increased again
+                    // Shine
+                    gfx.fillStyle(0xaabbff, 0.6);
+                    gfx.fillEllipse(48, 48, 30, 48);
+
+                    // String
+                    gfx.lineStyle(2, 0xffffff);
+                    gfx.beginPath(); gfx.moveTo(62, 125); gfx.lineTo(62, 175); gfx.strokePath();
+                    gfx.generateTexture('balloon_big', 125, 190); gfx.destroy();
+                }
+                if (!this.textures.exists('star_gold')) {
+                    const gfx = this.make.graphics().fillStyle(0xffff00);
+                    // Draw a 5-pointed star manually
+                    const points = [
+                        { x: 20, y: 0 }, { x: 25, y: 15 }, { x: 40, y: 15 }, { x: 28, y: 25 }, { x: 32, y: 40 },
+                        { x: 20, y: 30 }, { x: 8, y: 40 }, { x: 12, y: 25 }, { x: 0, y: 15 }, { x: 15, y: 15 }
+                    ];
+                    gfx.fillPoints(points);
+                    // Star Gloss REMOVED as per request
+                    gfx.generateTexture('star_gold', 40, 40); gfx.destroy();
+                }
+
+                // Car Game Placeholders
+                // Car Game Placeholders
+                for (let i = 1; i <= 5; i++) {
+                    if (!this.textures.exists(`car${i}`)) {
+                        const colors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0x00ffff];
+                        const gfx = this.make.graphics().fillStyle(colors[i - 1]).fillRect(0, 0, 50, 80);
+                        gfx.generateTexture(`car${i}`, 50, 80); gfx.destroy();
+                    }
+                }
+
+                if (!this.textures.exists('obstacle1')) {
+                    const gfx = this.make.graphics().fillStyle(0x555555).fillCircle(25, 25, 25);
+                    gfx.generateTexture('obstacle1', 50, 50); gfx.destroy();
+                }
+                if (!this.textures.exists('obstacle2')) {
+                    const gfx = this.make.graphics().fillStyle(0x8B4513).fillRect(0, 0, 50, 50);
+                    gfx.generateTexture('obstacle2', 50, 50); gfx.destroy();
+                }
+                if (!this.textures.exists('road')) {
+                    const gfx = this.make.graphics().fillStyle(0x333333).fillRect(0, 0, 800, 720);
+                    // Road Markings
+                    gfx.fillStyle(0xffffff);
+                    gfx.fillRect(390, 0, 20, 720);
+                    gfx.generateTexture('road', 800, 720); gfx.destroy();
+                }
+
+                // Parallelogram button with pink gradient
+                if (!this.textures.exists('levelButton')) {
+                    const btnGfx = this.make.graphics();
+                    // Create parallelogram shape (skewed rectangle)
+                    const width = 300;
+                    const height = 60;
+                    const skew = 20;
+
+                    btnGfx.fillStyle(0x000080, 1); // DodgerBlue
+
+                    // Draw gradient parallelogram - BLUE GRADIENT
+                    btnGfx.fillGradientStyle(0x4169e1, 0x4169e1, 0x0000cd, 0x0000cd, 1); // Blue gradient
+                    btnGfx.beginPath();
+                    btnGfx.moveTo(skew, 0);
+                    btnGfx.lineTo(width + skew, 0);
+                    btnGfx.lineTo(width, height);
+                    btnGfx.lineTo(0, height);
+                    btnGfx.closePath();
+                    btnGfx.fillPath();
+
+                    // Add shine effect (lighter gradient on top)
+                    btnGfx.fillGradientStyle(0xffffff, 0xffffff, 0xff69b4, 0xff69b4, 0.3);
+                    btnGfx.beginPath();
+                    btnGfx.moveTo(skew, 0);
+                    btnGfx.lineTo(width + skew, 0);
+                    btnGfx.lineTo(width + skew - 10, height * 0.4);
+                    btnGfx.lineTo(skew - 10, height * 0.4);
+                    btnGfx.closePath();
+                    btnGfx.fillPath();
+
+                    // Add border
+                    btnGfx.lineStyle(3, 0xff1493, 1);
+                    btnGfx.beginPath();
+                    btnGfx.moveTo(skew, 0);
+                    btnGfx.lineTo(width + skew, 0);
+                    btnGfx.lineTo(width, height);
+                    btnGfx.lineTo(0, height);
+                    btnGfx.closePath();
+                    btnGfx.strokePath();
+
+                    btnGfx.generateTexture('levelButton', width + skew, height);
+                    btnGfx.destroy();
+                }
+
+                // *** CRITICAL CHANGE ***
+                // I DELETED THE HERO GENERATION CODE HERE.
+                // Now it will use the 'hero' key loaded in preload().
+
+                this.scene.start('MainMenuScene');
+            }
+        }
+
+        // --- SCENE 2: MAIN MENU ---
+        class MainMenuScene extends Phaser.Scene {
+            constructor() { super({ key: 'MainMenuScene' }); }
+
+            create() {
+                // Start Main Theme if not playing
+                if (!gameState.bgm || !gameState.bgm.isPlaying) {
+                    if (!gameState.bgm) gameState.bgm = this.sound.add('maintheme', { loop: true, volume: 0.5 });
+                    if (!gameState.bgm.isPlaying) gameState.bgm.play();
+                }
+
+                // Handle Audio Context Suspension (Browser Autoplay Policy)
+                if (this.sound.context.state === 'suspended') {
+                    this.input.once('pointerdown', () => {
+                        this.sound.context.resume();
+                    });
+                }
+
+                // Main Menu Background
+                this.add.image(640, 360, 'mainMenuBg');
+
+                //this.add.text(640, 150, 'SKIP COUNT HEROES', { fontSize: '48px', fill: '#ffffff', fontStyle: 'bold' }).setOrigin(0.5);
+
+                this.createButton(700, 650, '                  ', () => {
+                    this.scene.start('ThemeSelectScene');
+                });
+                // Secret Key for Mini Games (Press 'M')
+                this.input.keyboard.on('keydown-M', () => {
+                    // Check for a combo, e.g., Ctrl+M or just M for now since it's "secret"
+                    this.scene.start('MiniGameSelectScene');
+                });
+            }
+
+            createButton(x, y, label, callback) {
+                const style = { fontSize: '32px', fill: '#0f0', padding: { x: 20, y: 10 }, fontFamily: 'Arial Black' };
+
+                // Only add backgroundColor if label is not empty
+                if (label !== '') {
+                    style.backgroundColor = '';
+                }
+
+                const btn = this.add.text(x, y, label, style)
+                    .setOrigin(0.5)
+                    .setInteractive({ useHandCursor: true });
+
+                btn.on('pointerover', () => {
+                    this.sound.play('menuselect');
+                    btn.setScale(1.1);
+                });
+                btn.on('pointerout', () => btn.setScale(1));
+                btn.on('pointerdown', () => {
+                    this.sound.play('menuclick');
+                    console.log("Audio: Click");
+                    callback();
+                });
+            }
+        }
+
+        // --- SCENE 3: THEME/NUMBER SELECT ---
+        class ThemeSelectScene extends Phaser.Scene {
+            constructor() { super({ key: 'ThemeSelectScene' }); }
+
+            create() {
+
+                this.add.image(640, 360, 'themeBg');
+
+                // Headings
+                this.add.text(200, 100, "FORWARD", {
+                    fontSize: '40px',
+                    fontFamily: 'Arial Black',
+                    color: '#ffffff',
+                    //stroke: '#000',
+                    //strokeThickness: 4
+                }).setOrigin(0.5);
+
+                this.add.text(1080, 100, "REVERSE", {
+                    fontSize: '40px',
+                    fontFamily: 'Arial Black',
+                    color: '#ffcc00',
+                    //stroke: '#000',
+                    //strokeThickness: 4
+                }).setOrigin(0.5);
+
+                // Define themes with colors
+                const themes = [
+                    { num: 1, name: "Jungle", color: 0x00ff00 },
+                    { num: 2, name: "Ice", color: 0x00ffff },
+                    { num: 3, name: "Desert", color: 0xffaa00 },
+                    { num: 4, name: "Space", color: 0x9933ff },
+                    { num: 5, name: "Volcano", color: 0xffff00 }
+                ];
+
+                // Hero Preview (Center Bottom)
+                this.heroPreview = this.add.image(640, 300, 'themehero1').setScale(0.5);
+
+                // Float animation
+                this.heroFloatTween = this.tweens.add({
+                    targets: this.heroPreview,
+                    y: 380,
+                    duration: 1000,
+                    yoyo: true,
+                    repeat: -1,
+                    ease: 'Sine.easeInOut'
+                });
+
+                // Generate Buttons
+                themes.forEach((t, index) => {
+                    const yPos = 200 + (index * 95);
+
+                    // Forward Button (Left Column: x=400)
+                    this.createThemeButton(200, yPos, t, false);
+
+                    // Reverse Button (Right Column: x=880)
+                    this.createThemeButton(1080, yPos, t, true);
+                });
+
+                // High Score Button (Center Bottom)
+                this.createHighscoreButton();
+            }
+
+            createHighscoreButton() {
+                // Use hsbg as button background
+                const container = this.add.container(640, 650);
+
+                // Background Image (scaled to button size)
+                const bg = this.add.image(0, 0, 'hsbg').setDisplaySize(300, 80);
+                bg.setInteractive({ useHandCursor: true });
+
+                const txt = this.add.text(0, 0, 'HIGH SCORES', {
+                    fontSize: '24px',
+                    fontFamily: 'Arial Black',
+                    color: '#ffffff',
+                    //stroke: '#000',
+                    //strokeThickness: 3
+                }).setOrigin(0.5);
+
+                container.add([bg, txt]);
+
+                // Hover Effects
+                bg.on('pointerover', () => {
+                    this.sound.play('menuselect');
+                    container.setScale(1.1);
+                });
+                bg.on('pointerout', () => container.setScale(1));
+
+                bg.on('pointerdown', () => {
+                    this.sound.play('menuclick');
+                    this.showHighscorePopup();
+                });
+            }
+
+            showHighscorePopup() {
+                // Use HTML Overlay for Table
+                const divId = 'highscore-overlay';
+                if (document.getElementById(divId)) return;
+
+                const div = document.createElement('div');
+                div.id = divId;
+                div.style.position = 'absolute';
+                div.style.top = '50%';
+                div.style.left = '50%';
+                div.style.transform = 'translate(-50%, -50%)';
+                div.style.width = '800px';
+                div.style.height = '600px';
+                div.style.width = '800px';
+                div.style.height = '600px';
+                div.style.backgroundColor = 'rgba(0, 0, 0, 0.9)'; // Revert to old black bg
+                // div.style.backgroundImage = 'url("hsbg.png")'; 
+                // div.style.backgroundSize = 'cover';
+                div.style.border = '4px solid #ffd700';
+                div.style.borderRadius = '20px';
+                div.style.padding = '20px';
+                div.style.zIndex = '10000';
+                div.style.display = 'flex';
+                div.style.flexDirection = 'column';
+                div.style.alignItems = 'center';
+                div.style.color = 'white';
+                div.style.fontFamily = 'Arial, sans-serif';
+
+                const title = document.createElement('h1');
+                title.innerText = 'HIGH SCORES';
+                title.style.margin = '10px 0';
+                title.style.color = '#ffd700';
+                div.appendChild(title);
+
+                const table = document.createElement('table');
+                table.style.width = '100%';
+                table.style.borderCollapse = 'collapse';
+                table.style.marginTop = '20px';
+                table.style.fontSize = '18px';
+                table.style.textAlign = 'center';
+
+                // Header
+                const thead = document.createElement('thead');
+                thead.innerHTML = `
+                    <tr style="background-color: #333; color: #aaa;">
+                        <th style="padding: 10px;">SKIP</th>
+                        <th style="padding: 10px;">DIRECTION</th>
+                        <th style="padding: 10px;">SCORE</th>
+                        <th style="padding: 10px;">TIME</th>
+                        <th style="padding: 10px;">MISTAKES</th>
+                    </tr>
+                `;
+                table.appendChild(thead);
+
+                // Body
+                const tbody = document.createElement('tbody');
+
+                for (let i = 1; i <= 5; i++) {
+                    const rowF = document.createElement('tr');
+                    const rowR = document.createElement('tr');
+
+                    // Styles
+                    rowF.style.backgroundColor = i % 2 === 0 ? '#222' : '#111';
+                    rowR.style.backgroundColor = i % 2 === 0 ? '#222' : '#111';
+                    const goldStyle = 'color: #ffd700;';
+
+                    // Data
+                    let sF = HighScoreManager.getScore(i, 1, false);
+                    let sR = HighScoreManager.getScore(i, 1, true);
+
+                    // Forward Row
+                    rowF.innerHTML = `
+                        <td style="padding: 10px;">${i}</td>
+                        <td style="padding: 10px;">FORWARD</td>
+                        <td style="padding: 10px; ${sF ? goldStyle : ''}">${sF ? sF.score : '-'}</td>
+                        <td style="padding: 10px;">${sF ? sF.time + 's' : '-'}</td>
+                        <td style="padding: 10px;">${sF ? sF.mistakes : '-'}</td>
+                    `;
+
+                    // Reverse Row
+                    rowR.innerHTML = `
+                        <td style="padding: 10px;">${i}</td>
+                        <td style="padding: 10px; color: #00ffff;">REVERSE</td>
+                        <td style="padding: 10px; ${sR ? goldStyle : ''}">${sR ? sR.score : '-'}</td>
+                        <td style="padding: 10px;">${sR ? sR.time + 's' : '-'}</td>
+                        <td style="padding: 10px;">${sR ? sR.mistakes : '-'}</td>
+                    `;
+
+                    tbody.appendChild(rowF);
+                    tbody.appendChild(rowR);
+                }
+                table.appendChild(tbody);
+                div.appendChild(table);
+
+                // Close Button
+                const closeBtn = document.createElement('button');
+                closeBtn.innerText = 'CLOSE';
+                closeBtn.style.marginTop = 'auto'; // Push to bottom
+                closeBtn.style.padding = '10px 30px';
+                closeBtn.style.fontSize = '20px';
+                closeBtn.style.backgroundColor = '#ff0000';
+                closeBtn.style.color = 'white';
+                closeBtn.style.border = 'none';
+                closeBtn.style.cursor = 'pointer';
+                closeBtn.onclick = () => {
+                    // We can't easily play phaser sound from DOM element click without context, but it's fine
+                    document.body.removeChild(div);
+                };
+
+                div.appendChild(closeBtn);
+                document.body.appendChild(div);
+            }
+
+            createThemeButton(x, y, t, isReverse) {
+                // Check if this Theme/Direction combination is unlocked (Start at Diff 1)
+                const isUnlocked = ProgressionManager.isUnlocked(t.num, isReverse, 1);
+
+                let btn = this.add.container(x, y);
+
+                // Background scaling
+                let bg = this.add.image(0, 0, 'menuAsset').setScale(0.4, 0.35);
+                if (isReverse) bg.setTint(0x00ffff);
+
+                // Grey out if locked
+                if (!isUnlocked) {
+                    bg.setTint(0x555555); // Dark grey
+                    bg.setAlpha(0.6);
+                }
+
+                // Interaction
+                if (isUnlocked) {
+                    bg.setInteractive({ useHandCursor: true });
+                }
+
+                let label = isReverse ? `REV SKIP ${t.num}` : `SKIP ${t.num}`;
+                let txt = this.add.text(0, 0, label, {
+                    fontSize: '24px',
+                    color: isUnlocked ? '#fff' : '#aaa', // Dim text if locked
+                    fontFamily: 'Arial Black',
+                }).setOrigin(0.5);
+
+                // Lock Icon (Optional)
+                if (!isUnlocked) {
+                    // Could add a lock icon here, but text/color change is sufficient for now
+                    // txt.setText("LOCKED"); 
+                }
+
+                btn.add([bg, txt]);
+
+                if (isUnlocked) {
+                    // Hover effects only if unlocked
+                    bg.on('pointerover', () => {
+                        this.sound.play('menuselect');
+                        this.tweens.add({
+                            targets: btn,
+                            scaleX: 1.1,
+                            scaleY: 1.1,
+                            duration: 200,
+                            ease: 'Back.easeOut'
+                        });
+                        this.heroPreview.setTexture(`themehero${t.num}`);
+                    });
+
+                    bg.on('pointerout', () => {
+                        this.tweens.add({
+                            targets: btn,
+                            scaleX: 1,
+                            scaleY: 1,
+                            duration: 200,
+                            ease: 'Back.easeIn'
+                        });
+                    });
+
+                    bg.on('pointerdown', () => {
+                        this.sound.play('menuclick');
+                        gameState.skipCount = t.num;
+                        gameState.heroColor = t.color;
+                        gameState.isReverse = isReverse;
+                        this.scene.start('DifficultySelectScene');
+                    });
+                }
+            }
+        }
+
+        // --- SCENE 4: DIFFICULTY SELECT ---
+        class DifficultySelectScene extends Phaser.Scene {
+            constructor() { super({ key: 'DifficultySelectScene' }); }
+
+            create() {
+                // Background
+                this.add.image(640, 360, 'themeBg');
+
+                this.add.text(640, 100, 'Select Difficulty', { fontSize: '32px', fontFamily: 'Arial Black' }).setOrigin(0.5);
+
+                for (let i = 1; i <= 5; i++) {
+                    let y = 200 + ((i - 1) * 90);
+
+                    // Check unlock status for this specific level (1-5)
+                    const isUnlocked = ProgressionManager.isUnlocked(gameState.skipCount, gameState.isReverse, i);
+
+                    // Create container for button
+                    let btnContainer = this.add.container(640, y);
+
+                    // Add parallelogram background
+                    let btnBg = this.add.image(0, 0, 'levelButton').setOrigin(0.5);
+
+                    if (isUnlocked) {
+                        btnBg.setInteractive({ useHandCursor: true });
+                    } else {
+                        btnBg.setTint(0x555555); // Grey out
+                        btnBg.setAlpha(0.6);
+                    }
+
+                    // Add text
+                    let btnText = this.add.text(0, 0, `Level ${i}`, {
+                        fontSize: '32px',
+                        fontFamily: 'Arial Black',
+                        color: isUnlocked ? '#ffffff' : '#aaaaaa',
+                        stroke: isUnlocked ? '#000000' : null,
+                        strokeThickness: isUnlocked ? 3 : 0
+                    }).setOrigin(0.5);
+
+                    if (!isUnlocked) {
+                        btnText.setText(`Level ${i}`);
+                    }
+
+                    btnContainer.add([btnBg, btnText]);
+
+                    if (isUnlocked) {
+                        // Hover effects
+                        btnBg.on('pointerover', () => {
+                            this.sound.play('menuselect');
+                            this.tweens.add({
+                                targets: btnContainer,
+                                scaleX: 1.05,
+                                scaleY: 1.05,
+                                duration: 150
+                            });
+                        });
+
+                        btnBg.on('pointerout', () => {
+                            this.tweens.add({
+                                targets: btnContainer,
+                                scaleX: 1,
+                                scaleY: 1,
+                                duration: 150
+                            });
+                        });
+
+                        btnBg.on('pointerdown', () => {
+                            this.sound.play('menuclick');
+                            gameState.difficulty = i;
+                            this.scene.start('GameScene');
+                        });
+                    }
+                }
+            }
+        }
+
+        // --- SCENE 5: MAIN GAME LOOP (Skip Counting) ---
+        // --- SCENE 5: MAIN GAME LOOP (Skip Counting) ---
+        // --- SCENE 5: MAIN GAME LOOP (Skip Counting) ---
+        // --- SCENE 5: MAIN GAME LOOP (Skip Counting) ---
+        // --- SCENE 5: MAIN GAME LOOP (Skip Counting) ---
+        // --- SCENE 5: MAIN GAME LOOP (Skip Counting) ---
+        // --- SCENE 5: MAIN GAME LOOP (Skip Counting) ---
+        class GameScene extends Phaser.Scene {
+            constructor() { super({ key: 'GameScene' }); }
+
+            create() {
+                // Stop Main Theme (from Menu)
+                if (gameState.bgm && gameState.bgm.isPlaying) {
+                    gameState.bgm.stop();
+                }
+
+                // Play Gameplay Theme
+                const themeBgmKey = `theme${gameState.skipCount}_bgm`;
+                this.gameBgm = this.sound.add(themeBgmKey, { loop: true, volume: 0.5 });
+                this.gameBgm.play();
+                this.events.on('shutdown', () => { if (this.gameBgm) this.gameBgm.stop(); });
+
+                // Setup Variables
+                this.stepCount = 0;
+                this.maxSteps = 10;
+
+                // Difficulty Logic for Starting Number
+                // Difficulty Logic for Starting Number
+                let minVal, maxVal;
+
+                if (gameState.isReverse) {
+                    // --- REVERSE MODE: START HIGH ---
+                    // Calculate a start value that ensures we don't hit negative numbers
+                    // We need to jump 10 times. Total decrement = 10 * skipCount.
+                    // Start must be >= 10 * skipCount.
+                    const minSafeStart = 12 * gameState.skipCount;
+                    const difficultyAdder = (gameState.difficulty - 1) * 5 * gameState.skipCount;
+                    gameState.currentNumber = minSafeStart + difficultyAdder;
+                } else {
+                    // --- FORWARD MODE: START LOW ---
+                    // Strategy: Pick a base range based on difficulty, but snapping to skipCount multiples
+                    let minBase = 0;
+                    let maxBase = 0;
+
+                    if (gameState.difficulty === 1) {
+                        minBase = 1; maxBase = 1;
+                    } else if (gameState.difficulty === 2) {
+                        minBase = 5; maxBase = 15;
+                    } else if (gameState.difficulty === 3) {
+                        minBase = 15; maxBase = 30;
+                    } else if (gameState.difficulty === 4) {
+                        minBase = 30; maxBase = 50;
+                    } else {
+                        minBase = 50; maxBase = 80;
+                    }
+
+                    // Convert base range to multiples
+                    // e.g. skip=3, diff=1 (1-5) -> 3
+                    // e.g. skip=5, diff=2 (5-15) -> 5, 10, 15
+                    let startMult = Math.ceil(minBase * gameState.skipCount / gameState.skipCount); // Logic simplifies to just ensuring multiple
+                    // Actually, let's just use the range directly as multiples indices
+                    // e.g. Start at (Random(1,3) * skipCount)
+
+                    const minMult = minBase;
+                    const maxMult = maxBase;
+
+                    const randomMult = Phaser.Math.Between(minMult, maxMult);
+                    gameState.currentNumber = randomMult * gameState.skipCount;
+                }
+
+                this.isJumping = false;
+                gameState.mistakes = 0; // Reset mistakes
+                this.wrongAttempts = 0;
+                this.elapsedTime = 0; // Reset Timer
+
+                // --- CONFIGURATION ---
+                const layout = themeLayoutConfig[gameState.skipCount] || themeLayoutConfig[1];
+                this.platformGap = layout.platformGap;
+                this.platformY = layout.platformY;
+                this.heroYOffset = layout.heroYOffset;
+
+                // Physics Config
+                this.heroBodyW = layout.bodyW || 100;
+                this.heroBodyH = layout.bodyH || 120;
+                this.heroBodyOffX = layout.bodyOffX !== undefined ? layout.bodyOffX : 20;
+                this.heroBodyOffY = layout.bodyOffY !== undefined ? layout.bodyOffY : 40;
+
+                this.lastPlatformX = 150; // Reduce gap: 150px from left
+
+                this.lastPlatformX = 150; // Reduce gap: 150px from left
+
+                // 1. Background - Dynamic Listing
+                const bgKey = `bg${gameState.skipCount}`;
+                // Use TileSprite for repeatable background
+                // x=640, y=360 (center of screen), width=1280, height=720
+                this.bg = this.add.tileSprite(640, 360, 1280, 720, bgKey);
+                this.bg.setScrollFactor(0); // Fix to camera, we scroll texture instead
+
+                // 2. UI
+                // Backgrounds for UI
+                // Left Background (Mistakes - Moved from Right)
+                this.add.image(150, 50, 'gameSceneMenu').setScrollFactor(0).setScale(0.6);
+
+                // Center Background (Timer)
+                this.add.image(640, 50, 'timeStone').setScrollFactor(0).setScale(0.5);
+
+                // Close Button (Top Right)
+                const closeBtn = this.add.image(1230, 50, 'closeBtn').setInteractive({ useHandCursor: true }).setScrollFactor(0).setScale(0.5);;
+                closeBtn.on('pointerdown', () => {
+                    this.scene.start('ThemeSelectScene');
+                });
+
+                // Wrong Attempts (Top Left - Moved from Right)
+                this.wrongText = this.add.text(70, 55, `MISTAKES: 0`, {
+                    fontSize: '28px',
+                    //stroke: '#000',
+                    //strokeThickness: 4,
+                    fontFamily: 'KIDZONE',
+                    color: '#473F68'
+                }).setOrigin(0, 0.5).setScrollFactor(0);
+
+                // Timer (Top Center)
+                this.elapsedTime = 0;
+                this.timerText = this.add.text(652, 50, '0', {
+                    fontSize: '28px',
+                    stroke: '#000',
+                    strokeThickness: 2,
+                    fontFamily: 'Arial Black',
+                    color: '#ffffff'
+                }).setOrigin(0.5).setScrollFactor(0);
+
+                // 3. Platforms Group
+                this.platforms = this.physics.add.staticGroup();
+                this.createStartPlatform();
+
+                // Create hero idle animation
+                // Key needs to be unique if frames differ, or just recreate 'hero-idle'
+                // Since this scene is restarted, we can overwrite 'hero-idle' or make it specific
+                const heroKey = `hero${gameState.skipCount}`;
+
+                // Remove existing anim if it exists to avoid conflict when switching themes
+                if (this.anims.exists('hero-idle')) {
+                    this.anims.remove('hero-idle');
+                }
+
+                let endValue, frameR;
+                if (gameState.skipCount === 3) {
+                    endValue = 24;
+                    frameR = 8
+                } else {
+                    endValue = 15
+                    frameR = 8
+                }
+                this.anims.create({
+                    key: 'hero-idle',
+                    frames: this.anims.generateFrameNumbers(heroKey, { start: 0, end: endValue }),
+                    frameRate: frameR,
+                    repeat: -1
+                });
+
+                // 4. Hero - positioned at left side
+                // 4. Hero - positioned at left side
+                // Hero Y Offset -95 puts feet (~565) slightly above platform top (~566).
+                // Body Height 120 (Top 40). Center 600-95=505. Feet 505+60=565.
+                // Hero Y Offset -95 puts feet (~565) slightly above platform top (~566).
+                // Body Height 120 (Top 40). Center 600-95=505. Feet 505+60=565.
+                this.hero = this.physics.add.sprite(150, this.platformY - this.heroYOffset, heroKey);
+                this.hero.setDepth(10); // Ensure hero is always in front
+                this.hero.body.setSize(this.heroBodyW, this.heroBodyH); // Trim height to exclude transparent feet area
+                this.hero.body.setOffset(this.heroBodyOffX, this.heroBodyOffY); // Shift body down/center 
+
+                //this.hero.setTint(gameState.heroColor);
+                this.hero.setCollideWorldBounds(false);
+                this.hero.play('hero-idle'); // Play the idle animation
+
+                // 5. Camera Follow - Instant X follow (1). Offset -490 locks hero at X=150 (640-490=150).
+                this.cameras.main.startFollow(this.hero, true, 1, 0.1, -490, 0);
+                this.cameras.main.setBounds(0, 0, Number.MAX_SAFE_INTEGER, 720);
+
+                // 6. Collision
+                this.physics.add.collider(this.hero, this.platforms);
+
+                // 7. Start Game
+                this.showCountdown();
+            }
+
+            createStartPlatform() {
+                const platKey = `platform${gameState.skipCount}`;
+                const p = this.platforms.create(this.lastPlatformX, this.platformY, platKey);
+
+                // Show current number on start platform
+                let t = this.add.text(this.lastPlatformX, this.platformY, gameState.currentNumber, {
+                    fontSize: '20px',
+                    color: '#ffffff',
+                    fontFamily: 'Arial Black'
+                }).setOrigin(0.5);
+
+                p.setData('label', t);
+            }
+
+            showCountdown() {
+                let count = 3;
+                const txt = this.add.text(640, 360, '3', { fontSize: '80px', stroke: '#000', strokeThickness: 6, fontFamily: 'Arial Black' }).setOrigin(0.5).setScrollFactor(0);
+
+                this.time.addEvent({
+                    delay: 1000,
+                    repeat: 3,
+                    callback: () => {
+                        count--;
+                        if (count > 0) txt.setText(count);
+                        else if (count === 0) txt.setText('GO!');
+                        else {
+                            txt.destroy();
+
+                            // Start Timer
+                            this.timerEvent = this.time.addEvent({
+                                delay: 1000,
+                                loop: true,
+                                callback: () => {
+                                    this.elapsedTime++;
+                                    this.timerText.setText(this.elapsedTime);
+                                }
+                            });
+
+                            this.spawnQuestionPlatforms();
+                        }
+                    }
+                });
+            }
+
+            spawnQuestionPlatforms() {
+                // Spawn 4 platforms to maintain 5 total (1 current + 4 ahead)
+
+                let correctVal;
+                if (gameState.isReverse) {
+                    correctVal = gameState.currentNumber - gameState.skipCount;
+                } else {
+                    correctVal = gameState.currentNumber + gameState.skipCount;
+                }
+
+                // Generate 3 wrong values
+                const wrongValues = [];
+                for (let i = 0; i < 3; i++) {
+                    let wrongVal;
+                    let safetyLimit = 0;
+                    do {
+                        wrongVal = correctVal + Phaser.Math.Between(-10, 10);
+                        safetyLimit++;
+                    } while (
+                        (wrongVal === correctVal || wrongVal < 0 || wrongValues.includes(wrongVal)) && safetyLimit < 50
+                    );
+
+                    // Fallbacks if stuck
+                    if (wrongVal < 0) wrongVal = 0;
+                    if (wrongVal === correctVal) wrongVal = correctVal + 1;
+                    if (wrongValues.includes(wrongVal)) wrongVal = wrongVal + 1;
+
+                    wrongValues.push(wrongVal);
+                }
+
+                // Create 4 platform slots
+                let slots = [];
+                for (let i = 1; i <= 4; i++) {
+                    slots.push({
+                        x: this.lastPlatformX + (this.platformGap * i),
+                        val: null
+                    });
+                }
+
+                // Shuffle values (1 correct + 3 wrong)
+                let values = [correctVal, ...wrongValues];
+                values.sort(() => Math.random() - 0.5);
+
+                slots.forEach((slot, index) => {
+                    slot.val = values[index];
+
+                    const platKey = `platform${gameState.skipCount}`;
+                    let p = this.platforms.create(slot.x, this.platformY, platKey).refreshBody();
+                    p.setInteractive({ useHandCursor: true });
+
+                    let t = '';
+                    if (gameState.skipCount == 4) {
+                        let t = this.add.text(slot.x, this.platformY, slot.val, { fontSize: '20px', color: '#ffffff', fontFamily: 'Arial Black', stroke: '#000', strokeThickness: 4 }).setOrigin(0.5);
+                        p.setData('label', t);
+                    } else {
+                        let t = this.add.text(slot.x, this.platformY, slot.val, { fontSize: '20px', color: '#ffffff', fontFamily: 'Arial Black' }).setOrigin(0.5);
+                        p.setData('label', t);
+                    }
+
+                    p.on('pointerdown', () => {
+                        if (!this.isJumping) {
+                            this.handleInput(slot.val, p, t);
+                        }
+                    });
+                });
+            }
+
+            handleInput(value, platformObj, textObj) {
+                let correct;
+                if (gameState.isReverse) {
+                    correct = gameState.currentNumber - gameState.skipCount;
+                } else {
+                    correct = gameState.currentNumber + gameState.skipCount;
+                }
+
+                if (value === correct) {
+                    // CORRECT
+                    this.isJumping = true;
+
+                    this.hero.body.allowGravity = false;
+                    this.hero.setVelocity(0, 0);
+
+                    // Move hero forward to next platform position
+                    const startX = this.hero.x;
+                    const startY = this.hero.y;
+                    const targetX = platformObj.x;
+                    const targetY = platformObj.y - this.heroYOffset; // Adjusted for taller platform (67px)
+                    const jumpHeight = 300;
+                    const dur = 800;
+
+                    // Custom Parabolic Jump Tween
+                    this.sound.play(`jump${gameState.skipCount}`);
+                    let jumpObj = { t: 0 };
+
+                    this.tweens.add({
+                        targets: jumpObj,
+                        t: 1,
+                        duration: dur,
+                        ease: 'Linear',
+                        onUpdate: () => {
+                            const t = jumpObj.t;
+
+                            // Linear X
+                            this.hero.x = startX + (targetX - startX) * t;
+
+                            // Parabolic Y: BaseY - Arc
+                            const baseY = startY + (targetY - startY) * t;
+                            const arcY = jumpHeight * 4 * t * (1 - t);
+                            this.hero.y = baseY - arcY;
+                        },
+                        onComplete: () => {
+                            this.hero.body.allowGravity = true;
+                            this.hero.setVelocityY(100);
+                            this.isJumping = false;
+
+                            // Update global tracker
+                            this.lastPlatformX = platformObj.x;
+
+                            // Play Mud Jump if Theme 1
+                            if (gameState.skipCount === 1) {
+                                this.sound.play('mudjump');
+                            }
+                            this.onJumpComplete(platformObj);
+                        }
+                    });
+
+                } else {
+                    // WRONG
+                    this.cameras.main.shake(200, 0.01);
+                    console.log("Audio: Sad Sound");
+
+                    gameState.mistakes++;
+                    this.wrongAttempts++;
+                    this.wrongText.setText(`Mistakes: ${this.wrongAttempts}`);
+
+                    this.showSadPopup();
+                }
+            }
+
+            onJumpComplete(platformObj) {
+                if (gameState.isReverse) {
+                    gameState.currentNumber -= gameState.skipCount;
+                } else {
+                    gameState.currentNumber += gameState.skipCount;
+                }
+                this.stepCount++;
+                //this.targetText.setText(`CURRENT: ${gameState.currentNumber}`);
+
+                // this.confettiEffect(platformObj.x, platformObj.y);
+
+                // if (platformObj.getData('label')) {
+                //     platformObj.getData('label').destroy();
+                // }
+
+                // --- CLEANUP ---
+                let platformsToDestroy = [];
+                this.platforms.children.each(plat => {
+                    if (plat !== platformObj) {
+                        platformsToDestroy.push(plat);
+                    }
+                });
+                platformsToDestroy.forEach(plat => {
+                    if (plat.getData('label')) plat.getData('label').destroy();
+                    plat.destroy();
+                });
+
+                // --- INSTANT SPAWN ---
+                if (this.stepCount < this.maxSteps) {
+                    this.spawnQuestionPlatforms();
+                } else {
+                    if (this.timerEvent) this.timerEvent.remove();
+                    // Save High Score
+                    HighScoreManager.saveScore(gameState.skipCount, gameState.difficulty, gameState.isReverse, this.elapsedTime, gameState.mistakes);
+
+                    // Unlock Next Level
+                    ProgressionManager.unlockNext(gameState.skipCount, gameState.isReverse, gameState.difficulty);
+
+                    if (this.gameBgm) this.gameBgm.stop(); // Stop game music on win
+                    this.showVictory();
+                }
+            }
+
+            showVictory() {
+                // 1. Stop Hero Animation
+                if (this.hero) {
+                    this.hero.anims.stop();
+                    this.hero.setFrame(0); // Set to idle static frame
+                }
+
+                // 2. Blur Background - DISABLED to keep UI sharp
+                /*
+                if (this.cameras.main.postFX) {
+                    const blurFx = this.cameras.main.postFX.addBlur(1, 0, 0, 0, 0xffffff);
+                    this.tweens.add({
+                        targets: blurFx,
+                        strength: 8, // Increased strength
+                        duration: 1500, // Slower blur
+                        ease: 'Sine.inOut'
+                    });
+                }
+                */
+
+                // 3. Launch Overlay Scene
+                this.scene.launch('VictoryOverlayScene');
+            }
+
+
+
+            confettiEffect(x, y) {
+                const particles = this.add.particles(x, y, 'confetti', {
+                    speed: { min: 100, max: 300 },
+                    angle: { min: 180, max: 360 },
+                    scale: { start: 1, end: 0 },
+                    lifespan: 800,
+                    gravityY: 300,
+                    quantity: 30
+                });
+                this.time.delayedCall(1000, () => particles.destroy());
+            }
+
+            showSadPopup() {
+                let cx = this.cameras.main.width / 2;
+                let cy = this.cameras.main.height / 2;
+
+                let container = this.add.container(cx, cy).setScrollFactor(0);
+
+                // Add video and play it
+                const videoKey = `wrongVideo${gameState.skipCount}`;
+                let wrongVideo = this.add.video(0, 0, videoKey).setScale(0.5);
+                wrongVideo.play();
+
+                // Make video interactive to close on click
+                wrongVideo.setInteractive({ useHandCursor: true });
+
+                container.add([wrongVideo]);
+
+                // Auto-close when video completes
+                wrongVideo.on('complete', () => {
+                    wrongVideo.stop();
+                    container.destroy();
+                });
+
+                // Close on click
+                wrongVideo.on('pointerdown', () => {
+                    wrongVideo.stop();
+                    container.destroy();
+                });
+            }
+
+            update() {
+                // Scroll background texture with camera
+                if (this.bg) {
+                    this.bg.tilePositionX = this.cameras.main.scrollX;
+                }
+            }
+        }
+
+        class VictoryOverlayScene extends Phaser.Scene {
+            constructor() { super({ key: 'VictoryOverlayScene' }); }
+
+            create() {
+                // 1. Dark Overlay for Cinematic Contrast
+                this.add.rectangle(640, 360, 1280, 720, 0x000000, 0.4);
+
+                // 2. Show Level Up Popup (Scaled to fit screen)
+                const popupKey = Math.random() > 0.5 ? 'levelup1' : 'levelup2';
+                const popup = this.add.image(640, 360, popupKey).setScale(0);
+
+                // Calculate scale to fit 80% of screen (taking smaller dimension)
+                // Default image sizes might be huge vs 1280x720
+                const targetHeight = this.scale.height * 0.8;
+                const targetWidth = this.scale.width * 0.8;
+
+                const scaleH = targetHeight / popup.height;
+                const scaleW = targetWidth / popup.width;
+                const finalScale = Math.min(scaleH, scaleW); // Fit inside
+
+                this.tweens.add({
+                    targets: popup,
+                    scaleX: finalScale,
+                    scaleY: finalScale,
+                    duration: 1000,
+                    ease: 'Back.out'
+                });
+
+                // 2. Victory Sounds Sequence
+                // congratulations -> applause -> crowdCheering
+                this.sound.play('congratulations');
+                this.time.delayedCall(2000, () => { // Approximation or use 'complete' listener if sound object created
+                    this.sound.play('applause');
+                    this.time.delayedCall(2000, () => {
+                        this.sound.play('crowdCheering');
+                    });
+                });
+
+                // 3. Falling Confetti
+                this.createFallingConfetti();
+
+                // 4. Cursor Follower Confetti
+                this.createCursorConfetti();
+
+                // 5. Wait 5 seconds then show Mini Boss Button
+                this.time.delayedCall(5000, () => {
+                    this.createMiniBossButton();
+                });
+            }
+
+            createFallingConfetti() {
+                const colors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff];
+
+                const emit = (texture) => {
+                    this.add.particles(0, 0, texture, {
+                        x: { min: 0, max: 1280 },
+                        y: -50,
+                        lifespan: 4000,
+                        speedY: { min: 100, max: 300 },
+                        speedX: { min: -50, max: 50 },
+                        scale: { start: 0.6, end: 0 },
+                        rotate: { start: 0, end: 360 },
+                        gravityY: 100,
+                        quantity: 2,
+                        frequency: 100,
+                        tint: colors,
+                        emitting: true
+                    });
+                };
+
+                emit('confetti_rect');
+                emit('confetti_circle');
+            }
+
+            createCursorConfetti() {
+                const colors = [0xffd700, 0xff69b4, 0x00ced1];
+
+                const emitter = this.add.particles(0, 0, 'confetti_circle', {
+                    speedX: { min: -50, max: 50 },
+                    speedY: { min: 50, max: 150 },
+                    gravityY: 300,
+                    scale: { start: 0.5, end: 0 },
+                    lifespan: 800,
+                    blendMode: 'NORMAL',
+                    tint: colors,
+                    emitting: false
+                });
+
+                this.input.on('pointermove', (pointer) => {
+                    emitter.emitParticleAt(pointer.x, pointer.y, 5);
+                });
+            }
+
+            createMiniBossButton() {
+                // RULE:
+                // 1. If more than 1 mistake, do not open mini game
+                // 2. If skipCount is 1, no mini game
+                if (gameState.mistakes > 1 || gameState.skipCount === 1) {
+                    const msg = gameState.skipCount === 1 ? "No Mini Game for Skip 1!" : "Too many mistakes for Mini Game!";
+                    this.add.text(640, 600, msg, { fontSize: '24px', color: '#888', fontFamily: 'Arial Black' }).setOrigin(0.5);
+                    return;
+                }
+
+                const btn = this.add.container(640, 600);
+
+                const bg = this.add.rectangle(0, 0, 300, 60, 0xff0000).setStrokeStyle(4, 0xffffff);
+                const txt = this.add.text(0, 0, "PLAY MINI GAME", {
+                    fontSize: '24px',
+                    fontFamily: 'Arial Black',
+                    color: '#fff'
+                }).setOrigin(0.5);
+
+                btn.add([bg, txt]);
+                bg.setInteractive({ useHandCursor: true });
+
+                bg.on('pointerover', () => bg.setFillStyle(0xff4444));
+                bg.on('pointerout', () => bg.setFillStyle(0xff0000));
+
+                bg.on('pointerdown', () => {
+                    this.scene.stop('GameScene');
+                    // Stop any lingering main bgm just in case
+                    if (gameState.bgm && gameState.bgm.isPlaying) {
+                        gameState.bgm.stop();
+                    }
+                    this.launchMiniGame();
+                });
+
+                // Animate entry
+                btn.setScale(0);
+                this.tweens.add({
+                    targets: btn,
+                    scaleX: 1,
+                    scaleY: 1,
+                    duration: 500,
+                    ease: 'Back.out'
+                });
+            }
+
+            launchMiniGame() {
+                // Determine which mini game to launch
+                const s = gameState.skipCount;
+                const r = gameState.isReverse;
+
+                // 1. Level 1: No Reward Game
+                if (s === 1) {
+                    // Ideally shouldn't reach here if button logic is correct, but safe to just return or generic
+                    console.log("No minigame for Level 1");
+                    return;
+                }
+
+                // 2. Level 2
+                if (s === 2) {
+                    if (!r) this.scene.start('PestGameScene');      // Forward
+                    else this.scene.start('BalloonPopScene');    // Reverse
+                    return;
+                }
+
+                // 3. Level 3
+                if (s === 3) {
+                    if (!r) this.scene.start('StarCollectorScene'); // Forward
+                    else this.scene.start('FishingGameScene');   // Reverse
+                    return;
+                }
+
+                // 4. Level 4
+                if (s === 4) {
+                    if (!r) this.scene.start('GhostScareScene');    // Forward
+                    else this.scene.start('WhackAMoleScene');    // Reverse
+                    return;
+                }
+
+                // 5. Level 5
+                if (s === 5) {
+                    if (!r) this.scene.start('MiniGameScene');      // Forward (Boss Battle)
+                    else this.scene.start('CarSelectScene');     // Reverse (Car Chase)
+                    return;
+                }
+            }
+        }
+        // --- SCENE 6: MINI GAME 1 (Boss Fight) ---
+        class MiniGameScene extends Phaser.Scene {
+            constructor() { super({ key: 'MiniGameScene' }); }
+
+            create() {
+                this.add.image(640, 360, 'bossbattle').setDisplaySize(1280, 720);
+                this.add.text(640, 50, 'BOSS BATTLE!', { fontSize: '32px', fontFamily: 'Arial Black', color: '#fff' }).setOrigin(0.5);
+
+                // Background Music
+                this.bgm = this.sound.add('fighttheme', { loop: true, volume: 0.5 });
+                this.bgm.play();
+                this.events.on('shutdown', () => { if (this.bgm) this.bgm.stop(); });
+
+                // Variables
+                this.heroHealth = 100;
+                this.villainHealth = 100;
+                this.isGameOver = false;
+
+                // Physics Groups
+                this.heroProjectiles = this.physics.add.group();
+                this.villainProjectiles = this.physics.add.group();
+
+                // Hero
+                this.hero = this.physics.add.sprite(150, 500, 'bosshero').setScale(0.15); // Adjust scale as needed
+                this.hero.setCollideWorldBounds(true);
+                this.hero.setGravityY(500);
+                this.hero.body.setSize(this.hero.width * 0.6, this.hero.height * 0.8);
+
+                // Villain
+                this.villain = this.physics.add.sprite(1100, 500, 'bossvillain').setScale(0.3); // Adjust scale as needed
+                this.villain.setCollideWorldBounds(true);
+                this.villain.setGravityY(500);
+                this.villain.body.setSize(this.villain.width * 0.6, this.villain.height * 0.8);
+                this.villain.setFlipX(true); // Face left if default is right
+
+                // Floor
+                let ground = this.add.rectangle(640, 690, 1280, 60, 0x444444);
+                this.physics.add.existing(ground, true);
+                this.physics.add.collider(this.hero, ground);
+                this.physics.add.collider(this.villain, ground);
+
+                // Health Bars
+                this.heroHealthText = this.add.text(150, 100, `Hero: ${this.heroHealth}%`, { fontSize: '24px', fontFamily: 'Arial Black', color: '#0f0', strokeThickness: 2, strokeColor: '#000' }).setOrigin(0.5);
+                this.villainHealthText = this.add.text(1100, 100, `Villain: ${this.villainHealth}%`, { fontSize: '24px', fontFamily: 'Arial Black', color: '#f00', strokeThickness: 2, strokeColor: '#000' }).setOrigin(0.5);
+
+                // Timer 60s
+                this.timeLeft = 60;
+                this.timerText = this.add.text(640, 100, `Time: ${this.timeLeft}`, { fontSize: '28px', fontFamily: 'Arial Black', color: '#fff', strokeThickness: 2, strokeColor: '#000' }).setOrigin(0.5);
+
+                this.time.addEvent({
+                    delay: 1000,
+                    repeat: 60,
+                    callback: () => {
+                        if (this.isGameOver) return;
+                        this.timeLeft--;
+                        this.timerText.setText(`Time: ${this.timeLeft}`);
+                        if (this.timeLeft <= 0) {
+                            this.endGame(false); // Time limit reached
+                        }
+                    }
+                });
+
+                // Controls
+                // Controls
+                this.cursors = this.input.keyboard.createCursorKeys();
+
+                this.input.on('pointerdown', (pointer) => {
+                    if (this.isGameOver) return;
+                    // Throw knife towards pointer
+                    this.throwKnife(this.hero, pointer.x, pointer.y, this.heroProjectiles);
+                });
+
+                // Collisions
+                this.physics.add.collider(this.heroProjectiles, this.villain, (villain, knife) => {
+                    knife.destroy();
+                    this.damageVillain();
+                });
+
+                this.physics.add.collider(this.villainProjectiles, this.hero, (hero, knife) => {
+                    knife.destroy();
+                    this.damageHero();
+                });
+
+                // Villain AI
+                this.villainTimer = this.time.addEvent({
+                    delay: 1500,
+                    loop: true,
+                    callback: () => this.villainAI()
+                });
+
+                // Back Button
+                const backBtn = this.add.text(100, 50, 'EXIT', { fontSize: '24px', color: '#f00' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => this.scene.start('MiniGameSelectScene'));
+            }
+
+            update() {
+                // Jump Logic
+                if (this.cursors.space.isDown && this.hero.body.touching.down && !this.isGameOver) {
+                    this.hero.setVelocityY(-400);
+                }
+
+                // Rotate Projectiles
+                this.heroProjectiles.children.each(knife => {
+                    if (knife.active) knife.angle += 15;
+                });
+                this.villainProjectiles.children.each(knife => {
+                    if (knife.active) knife.angle -= 15;
+                });
+            }
+
+            throwKnife(source, targetX, targetY, group) {
+                const knife = group.create(source.x, source.y, 'knife').setScale(0.5);
+                knife.body.allowGravity = false;
+                this.sound.play('knifethrow');
+                this.physics.moveTo(knife, targetX, targetY, 600);
+
+                // Destroy if out of bounds
+                this.time.delayedCall(2000, () => {
+                    if (knife.active) knife.destroy();
+                });
+            }
+
+            villainAI() {
+                if (this.isGameOver || !this.villain.active) return;
+
+                // Random Jump
+                if (Math.random() > 0.5 && this.villain.body.touching.down) {
+                    this.villain.setVelocityY(-400);
+                }
+
+                // Random Throw (Aim at hero with some variance)
+                if (Math.random() > 0.3) {
+                    const varianceX = Phaser.Math.Between(-50, 50);
+                    const varianceY = Phaser.Math.Between(-50, 50);
+                    this.throwKnife(this.villain, this.hero.x + varianceX, this.hero.y + varianceY, this.villainProjectiles);
+                }
+            }
+
+            damageHero() {
+                if (this.isGameOver) return;
+                this.heroHealth -= 2;
+                if (this.heroHealth < 0) this.heroHealth = 0;
+                this.heroHealthText.setText(`Hero: ${this.heroHealth}%`);
+                this.sound.play('knifehit');
+                this.cameras.main.shake(100, 0.01);
+
+                if (this.heroHealth <= 0) {
+                    this.endGame(false);
+                }
+            }
+
+            damageVillain() {
+                if (this.isGameOver) return;
+                this.villainHealth -= 5;
+                if (this.villainHealth < 0) this.villainHealth = 0;
+                this.villainHealthText.setText(`Villain: ${this.villainHealth}%`);
+                this.sound.play('knifehit');
+                this.cameras.main.shake(100, 0.01);
+
+                if (this.villainHealth <= 0) {
+                    this.endGame(true);
+                }
+            }
+
+            endGame(playerWon) {
+                this.isGameOver = true;
+                this.villainTimer.remove();
+
+                const msg = playerWon ? "YOU WIN!" : "GAME OVER";
+                const color = playerWon ? '#0f0' : '#f00';
+
+                this.add.text(640, 360, msg, { fontSize: '80px', color: color, fontFamily: 'Arial Black', stroke: '#fff', strokeThickness: 4 }).setOrigin(0.5);
+
+                this.time.delayedCall(3000, () => {
+                    this.scene.start('MainMenuScene');
+                });
+            }
+        }
+
+        // --- NEW MINI GAME SCENES ---
+
+        // 1. PEST GAME (Iframe Overlay)
+        class PestGameScene extends Phaser.Scene {
+            constructor() { super({ key: 'PestGameScene' }); }
+            create() {
+                this.add.text(640, 50, 'PEST DEFENDER', { fontSize: '32px', fontFamily: 'Arial Black' }).setOrigin(0.5);
+
+                // Create Iframe using DOM element
+                const iframeId = 'pest-game-frame';
+                // Remove if exists
+                const existing = document.getElementById(iframeId);
+                if (existing) existing.remove();
+
+                const iframe = document.createElement('iframe');
+                iframe.id = iframeId;
+                iframe.src = 'https://pestgame.com/';
+                iframe.style.position = 'absolute';
+                iframe.style.top = '150px';
+                iframe.style.left = '50%';
+                iframe.style.transform = 'translateX(-50%)';
+                iframe.style.width = '1000px';
+                iframe.style.height = '350px'; // Cropped bottom ad
+                iframe.style.zIndex = '1000';
+                iframe.style.border = '4px solid #fff';
+                // Attempt to set custom cursor (Fly Swatter)
+                // Using a generic flyswatter icon from a data URI for reliability
+                const flySwatterCursor = "url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAABGdBTUEAALGPC/xhBQAAAAFzUkdCAK7OHOkAAAAJcEhZcwAADsMAAA7DAcdvqGQAAACmUExURQAAAAAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/wAA/87sTiUAAABKdFJOUwABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKzs+V8wAAAQZJREFUOMuVk9kSwjAMQzufaQmF7v//2hVaalJ26UyfMh7LshwB4F/WR8D7/Ah4n88C5+Mh4Hw6BAp6t0MJeul3KIGe+h1KoId+hxLopd+hBHrqdyiBnvodSqCn/o9CWd9v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2d5v+4tD2X7/3+0fH2EdX7h7A+EAAAAASUVORK5CYII='), auto";
+
+                iframe.style.cursor = flySwatterCursor;
+                document.body.appendChild(iframe);
+
+                // Timer 60s
+                let timeLeft = 60;
+                const timerText = this.add.text(640, 680, `Time Left: ${timeLeft}`, { fontSize: '24px' }).setOrigin(0.5);
+
+                this.time.addEvent({
+                    delay: 1000,
+                    repeat: 60,
+                    callback: () => {
+                        timeLeft--;
+                        timerText.setText(`Time Left: ${timeLeft}`);
+                        if (timeLeft <= 0) {
+                            // Cleanup
+                            const el = document.getElementById(iframeId);
+                            if (el) el.remove();
+                            this.scene.start('MainMenuScene');
+                        }
+                    }
+                });
+
+                // Add Back Button just in case
+                const backBtn = this.add.text(100, 50, 'EXIT', { fontSize: '24px', color: '#f00', backgroundColor: '#fff' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => {
+                    const el = document.getElementById(iframeId);
+                    if (el) el.remove();
+                    this.scene.start('MainMenuScene');
+                });
+            }
+        }
+
+        // 2. BALLOON POP SCENE
+        class BalloonPopScene extends Phaser.Scene {
+            constructor() { super({ key: 'BalloonPopScene' }); }
+            create() {
+                this.add.image(640, 360, 'balloonbg').setDisplaySize(1280, 720); // Background
+                this.score = 0;
+                this.scoreText = this.add.text(640, 50, 'Score: 0', { fontSize: '40px', fontFamily: 'Arial Black', color: '#fff' }).setOrigin(0.5);
+
+                // Background Music
+                this.bgm = this.sound.add('baloonbgm', { loop: true, volume: 0.5 });
+                this.bgm.play();
+                this.events.on('shutdown', () => { if (this.bgm) this.bgm.stop(); });
+
+                // Cursor custom
+                this.input.setDefaultCursor('none');
+                this.pinCursor = this.add.image(0, 0, 'paperpin').setScale(.03).setDepth(100);
+
+                this.input.on('pointermove', (ptr) => {
+                    this.pinCursor.setPosition(ptr.x, ptr.y);
+                });
+
+                // Spawn Balloons
+                this.time.addEvent({
+                    delay: 500, // Every 0.5s
+                    loop: true,
+                    callback: () => this.spawnBalloon()
+                });
+
+                // Game Timer
+                let timeLeft = 60;
+                this.timerText = this.add.text(1100, 50, `Timer: ${timeLeft}s`, { fontSize: '24px', fontFamily: 'Arial Black', color: '#fff', stroke: '#000', strokeThickness: 2 });
+
+                this.time.addEvent({
+                    delay: 1000,
+                    repeat: 60,
+                    callback: () => {
+                        timeLeft--;
+                        this.timerText.setText(`Timer: ${timeLeft}s`);
+                        if (timeLeft <= 0) {
+                            this.input.setDefaultCursor('default');
+                            this.scene.start('MainMenuScene');
+                        }
+                    }
+                });
+
+                // Back Button
+                const backBtn = this.add.text(100, 50, 'EXIT', { fontSize: '24px', color: '#f00' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => { this.input.setDefaultCursor('default'); this.scene.start('MainMenuScene'); });
+            }
+
+            spawnBalloon() {
+                const isBig = Math.random() > 0.5;
+                const points = isBig ? 2 : 1;
+                const key = isBig ? 'balloon_big' : 'balloon_small';
+
+                const x = Phaser.Math.Between(100, 1180);
+                const b = this.physics.add.sprite(x, 750, key);
+
+                const speed = isBig ? -100 : -200; // Small faster
+                b.setVelocityY(speed);
+
+                b.setInteractive();
+                b.on('pointerdown', () => {
+                    this.tweens.add({ targets: b, scaleX: 1.5, scaleY: 1.5, alpha: 0, duration: 200, checkLooped: false, onComplete: () => b.destroy() });
+                    this.score += points;
+                    this.scoreText.setText(`Score: ${this.score}`);
+                    this.sound.play('baloonpop');
+                    // this.sound.play('plusone');
+
+                    // Show Floating Text
+                    const txt = this.add.text(b.x, b.y, `+${points}`, { fontSize: '32px', fontFamily: 'Arial Black', color: '#0f0', stroke: '#000', strokeThickness: 3 }).setOrigin(0.5);
+                    this.tweens.add({
+                        targets: txt,
+                        y: b.y - 50,
+                        alpha: 0,
+                        duration: 800,
+                        onComplete: () => txt.destroy()
+                    });
+                });
+            }
+        }
+
+        // 3. STAR COLLECTOR SCENE
+        class StarCollectorScene extends Phaser.Scene {
+            constructor() { super({ key: 'StarCollectorScene' }); }
+            create() {
+                this.physics.resume(); // Ensure physics is running
+                // Image is 1504x688. Game is 1280x720.
+                // To cover 720 height, we need scale 720/688 = 1.047. Width becomes 1504*1.047 = 1574.
+                // So we center it.
+                this.add.image(640, 360, 'starbg').setDisplaySize(1574, 720);
+
+                // Background Music
+                this.bgm = this.sound.add('starrynight', { loop: true, volume: 0.5 });
+                this.bgm.play();
+                this.events.on('shutdown', () => { if (this.bgm) this.bgm.stop(); });
+                this.score = 0;
+                this.scoreText = this.add.text(640, 50, 'Score: 0', { fontSize: '40px', fontFamily: 'Arial Black', color: '#fff' }).setOrigin(0.5);
+
+                // Connector/Basket
+                this.basket = this.physics.add.sprite(640, 600, 'basket').setScale(.3);
+                this.basket.setImmovable(true);
+                // this.physics.add.existing(this.basket); // REMOVED REDUNDANT CALL
+
+                // Input handling (Basket constrained > 80% screen height = bottom 20%)
+                this.input.on('pointermove', (ptr) => {
+                    this.basket.x = ptr.x;
+                    // Constrain Y: 80% of 720 = 576. 
+                    let y = ptr.y;
+                    if (y < 576) y = 576;
+                    this.basket.y = y;
+                });
+
+                // Spawn Stars
+                this.stars = this.physics.add.group();
+                this.time.addEvent({
+                    delay: 400,
+                    loop: true,
+                    callback: () => {
+                        const x = Phaser.Math.Between(50, 1230);
+                        // Use group.create instead of external sprite
+                        const s = this.stars.create(x, -50, 'star_gold');
+                        s.setVelocityY(Phaser.Math.Between(100, 300));
+                    }
+                });
+
+                this.physics.add.overlap(this.basket, this.stars, (basket, star) => {
+                    // Floating Text
+                    const txt = this.add.text(star.x, star.y, '+1', { fontSize: '32px', fontFamily: 'Arial Black', color: '#ffff00', stroke: '#000', strokeThickness: 3 }).setOrigin(0.5);
+                    this.tweens.add({
+                        targets: txt,
+                        y: star.y - 50,
+                        alpha: 0,
+                        duration: 800,
+                        onComplete: () => txt.destroy()
+                    });
+
+                    star.destroy();
+                    this.score++;
+                    this.scoreText.setText(`Score: ${this.score}`);
+                    this.sound.play('plusone');
+                });
+
+                // Timer
+                // this.time.delayedCall(60000, () => this.scene.start('MainMenuScene'));
+                // Timer 60s
+                let timeLeft = 60;
+                const timerText = this.add.text(1100, 50, `Time: ${timeLeft}`, { fontSize: '28px', fontFamily: 'Arial Black', color: '#fff', strokeThickness: 2, strokeColor: '#000' }).setOrigin(0.5);
+
+                this.time.addEvent({
+                    delay: 1000,
+                    repeat: 60,
+                    callback: () => {
+                        timeLeft--;
+                        timerText.setText(`Time: ${timeLeft}`);
+                        if (timeLeft <= 0) {
+                            this.scene.start('MainMenuScene');
+                        }
+                    }
+                });
+
+                // Back Button
+                const backBtn = this.add.text(100, 50, 'EXIT', { fontSize: '24px', color: '#f00' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => { this.scene.start('MainMenuScene'); });
+            }
+        }
+
+        // 4. GHOST SCARE SCENE
+        class GhostScareScene extends Phaser.Scene {
+            constructor() { super({ key: 'GhostScareScene' }); }
+            create() {
+                // Background
+                this.add.image(640, 360, 'ghostbg').setDisplaySize(1200, 600);
+
+                this.add.text(640, 50, 'SURVIVE THE GHOST!', { fontSize: '32px', color: '#f00', fontFamily: 'Arial Black', stroke: '#fff', strokeThickness: 4 }).setOrigin(0.5);
+
+                // Background Music
+                this.bgm = this.sound.add('ghostbgm', { loop: true, volume: 0.6 });
+                this.bgm.play();
+                this.events.on('shutdown', () => { if (this.bgm) this.bgm.stop(); });
+
+                // Hero as Cursor
+                this.hero = this.physics.add.sprite(640, 600, 'ghosthero');
+                // Scale hero if needed since it's 7MB? The file size was huge in the list (7824044 bytes ~ 7.8MB).
+                // Let's safe-guard scale it down if it's massive.
+                this.hero.setScale(0.1);
+                this.hero.setCollideWorldBounds(true);
+                // Tight Hitbox - Use setSize relative to frame size (works better than absolute circle with huge assets)
+                // Center the hitbox: 40% of width/height, centered
+                this.hero.body.setSize(this.hero.width * 0.4, this.hero.height * 0.4);
+                this.hero.body.setOffset(this.hero.width * 0.3, this.hero.height * 0.3);
+                this.input.setDefaultCursor('none');
+
+                this.input.on('pointermove', (ptr) => {
+                    this.hero.setPosition(ptr.x, ptr.y);
+                });
+
+                // Lives System
+                this.lives = 2;
+                this.livesText = this.add.text(100, 100, `Lives: ${this.lives}`, { fontSize: '24px', fontFamily: 'Arial Black', color: '#fff' }).setOrigin(0.5);
+                this.isInvulnerable = false;
+
+                // Ghost
+                this.ghost = this.physics.add.sprite(640, 100, 'ghost');
+                this.ghost.setScale(0.1);
+                // Tight Hitbox
+                this.ghost.body.setSize(this.ghost.width * 0.4, this.ghost.height * 0.4);
+                this.ghost.body.setOffset(this.ghost.width * 0.3, this.ghost.height * 0.3);
+
+
+                // Chase Logic
+                this.time.addEvent({
+                    delay: 100,
+                    loop: true,
+                    callback: () => {
+                        if (this.isGameOver) return;
+                        this.physics.moveToObject(this.ghost, this.hero, 200); // Speed 200
+                    }
+                });
+
+                this.physics.add.overlap(this.hero, this.ghost, () => {
+                    if (this.isInvulnerable) return;
+
+                    this.lives--;
+                    this.livesText.setText(`Lives: ${this.lives}`);
+
+                    if (this.lives <= 0) {
+                        this.add.text(640, 360, 'GHOST WINS!', { fontSize: '80px', color: '#f00', fontFamily: 'Arial Black', stroke: '#fff', strokeThickness: 4 }).setOrigin(0.5);
+                        this.physics.pause();
+                        this.time.delayedCall(2000, () => {
+                            this.input.setDefaultCursor('default');
+                            this.scene.start('MainMenuScene');
+                        });
+                    } else {
+                        // Invulnerability & Reset
+                        this.isInvulnerable = true;
+                        this.hero.setAlpha(0.5);
+                        this.cameras.main.shake(200, 0.01);
+
+                        // Reset Positions
+                        this.hero.setPosition(640, 600);
+                        this.ghost.setPosition(640, 100);
+
+                        this.time.delayedCall(1500, () => {
+                            this.isInvulnerable = false;
+                            this.hero.setAlpha(1);
+                        });
+                    }
+                });
+
+                // Timer Display
+                let timeLeft = 60;
+                const timerText = this.add.text(640, 680, `${timeLeft}`, { fontSize: '40px', fontFamily: 'Arial Black', color: '#fff' }).setOrigin(0.5);
+
+                this.time.addEvent({
+                    delay: 1000,
+                    repeat: 60,
+                    callback: () => {
+                        timeLeft--;
+                        if (timeLeft >= 0) timerText.setText(`${timeLeft}`);
+
+                        if (timeLeft === 0) {
+                            this.isGameOver = true;
+                            this.ghost.setVelocity(0, 0);
+                            this.add.text(640, 360, 'HERO WINS!', { fontSize: '80px', color: '#0f0', fontFamily: 'Arial Black', stroke: '#fff', strokeThickness: 4 }).setOrigin(0.5);
+                            this.time.delayedCall(2000, () => {
+                                this.input.setDefaultCursor('default');
+                                this.scene.start('MainMenuScene');
+                            });
+                        }
+                    }
+                });
+
+                // Back Button
+                const backBtn = this.add.text(100, 50, 'EXIT', { fontSize: '24px', color: '#f00' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => { this.input.setDefaultCursor('default'); this.scene.start('MainMenuScene'); });
+            }
+        }
+
+        // 5. FISHING GAME SCENE
+        class FishingGameScene extends Phaser.Scene {
+            constructor() { super({ key: 'FishingGameScene' }); }
+
+            create() {
+                // Background
+                this.add.image(640, 360, 'fishingbg').setDisplaySize(1280, 720);
+
+                // Background Music
+                this.bgm = this.sound.add('oceanwaves', { loop: true, volume: 0.5 });
+                this.bgm.play();
+                this.events.on('shutdown', () => { if (this.bgm) this.bgm.stop(); });
+
+                // FORCE RESUME PHYSICS (In case previous scene paused it)
+                this.physics.resume();
+                console.log("Fishing Scene Started - Physics Resumed");
+
+                // Variables
+                this.fishingState = 'idle'; // 'idle', 'casting', 'reeling'
+                this.score = 0;
+                this.hookSpeed = 600;
+                this.boatYPosition = 720 * 0.2;
+                this.bubbles = [];
+                this.caughtFish = null;
+
+                // Graphics
+                this.lineGraphics = this.add.graphics();
+
+                // Boat
+                this.boat = this.physics.add.image(640, this.boatYPosition, 'boat').setScale(0.5);
+                this.boat.setCollideWorldBounds(true);
+                this.boat.setDepth(10);
+
+                // Hook
+                this.hook = this.physics.add.image(this.boat.x, this.boatYPosition, null);
+                this.hook.setVisible(false);
+                this.hook.setSize(20, 20);
+
+                // Fishes Group
+                this.fishes = this.physics.add.group();
+
+                // UI
+                this.scoreText = this.add.text(640, 50, 'Catch: 0', {
+                    fontSize: '48px',
+                    fontFamily: 'Arial Black',
+                    fill: '#ffffff',
+                    stroke: '#000000',
+                    strokeThickness: 6
+                }).setOrigin(0.5).setDepth(20);
+
+                // Timer 60s
+                this.timeLeft = 60;
+                this.timerText = this.add.text(1100, 50, `Time: ${this.timeLeft}`, {
+                    fontSize: '28px',
+                    fontFamily: 'Arial Black',
+                    fill: '#ffffff',
+                    stroke: '#000000',
+                    strokeThickness: 4
+                }).setOrigin(0.5).setDepth(20);
+
+                this.time.addEvent({
+                    delay: 1000,
+                    repeat: 60,
+                    callback: () => {
+                        this.timeLeft--;
+                        this.timerText.setText(`Time: ${this.timeLeft}`);
+                        if (this.timeLeft <= 0) {
+                            this.scene.start('MiniGameSelectScene');
+                        }
+                    }
+                });
+
+                // Back Button
+                const backBtn = this.add.text(100, 50, 'EXIT', { fontSize: '24px', color: '#f00' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => {
+                    this.scene.start('MiniGameSelectScene');
+                });
+
+                // Input
+                this.input.on('pointermove', (pointer) => {
+                    if (this.fishingState === 'idle') {
+                        this.boat.x = Phaser.Math.Clamp(pointer.x, 100, 1180);
+                        this.hook.x = this.boat.x;
+                        this.hook.y = this.boat.y;
+                    }
+                });
+
+                this.input.on('pointerdown', () => {
+                    if (this.fishingState === 'idle') {
+                        this.startFishing();
+                    }
+                });
+
+                // Colliders
+                this.physics.add.overlap(this.hook, this.fishes, (hook, fish) => this.catchFish(hook, fish), null, this);
+
+                // Timers
+                this.time.addEvent({ delay: 1200, callback: () => this.spawnFish(), loop: true });
+                this.time.addEvent({ delay: 300, callback: () => this.spawnBubble(), loop: true });
+            }
+
+            update(time, delta) {
+                // Bubbles
+                this.bubbles.forEach((b, index) => {
+                    b.y -= b.speed;
+                    b.x += Math.sin(time / 200 + b.offset) * 0.5;
+                    if (b.y < -50) {
+                        b.destroy();
+                        this.bubbles.splice(index, 1);
+                    }
+                });
+
+                // Line Drawing
+                this.lineGraphics.clear();
+                if (this.fishingState !== 'idle') {
+                    this.lineGraphics.lineStyle(3, 0xffffff, 1);
+                    this.lineGraphics.beginPath();
+                    this.lineGraphics.moveTo(this.boat.x, this.boat.y);
+                    this.lineGraphics.lineTo(this.hook.x, this.hook.y);
+                    this.lineGraphics.strokePath();
+
+                    // Hook Visual
+                    this.lineGraphics.lineStyle(3, 0xffd700, 1);
+                    this.lineGraphics.beginPath();
+                    const hx = this.hook.x;
+                    const hy = this.hook.y;
+                    this.lineGraphics.moveTo(hx, hy);
+                    this.lineGraphics.lineTo(hx, hy + 15);
+                    this.lineGraphics.arc(hx - 10, hy + 15, 10, 0, Phaser.Math.DegToRad(180), false);
+                    this.lineGraphics.strokePath();
+                }
+
+                // Fishing Logic
+                if (this.fishingState === 'casting') {
+                    this.hook.y += (this.hookSpeed * delta) / 1000;
+                    if (this.hook.y >= 700) this.reelIn();
+                } else if (this.fishingState === 'reeling') {
+                    this.hook.y -= (this.hookSpeed * delta) / 1000;
+
+                    if (this.caughtFish && this.caughtFish.active) {
+                        this.caughtFish.x = this.hook.x;
+                        this.caughtFish.y = this.hook.y + 20;
+                        this.caughtFish.setRotation(Math.PI / 2);
+                    }
+
+                    if (this.hook.y <= this.boat.y) this.finishFishing();
+                }
+
+                // Cleanup Fishes
+                this.fishes.getChildren().forEach(fish => {
+                    if (fish.active) {
+                        if ((fish.getData('direction') === 1 && fish.x > 1400) ||
+                            (fish.getData('direction') === -1 && fish.x < -150)) {
+                            fish.destroy();
+                        }
+                    }
+                });
+            }
+
+            startFishing() {
+                this.fishingState = 'casting';
+                this.hook.x = this.boat.x;
+                this.hook.y = this.boat.y;
+            }
+
+            reelIn() {
+                this.fishingState = 'reeling';
+            }
+
+            catchFish(hook, fish) {
+                if (this.fishingState === 'casting') {
+                    this.fishingState = 'reeling';
+                    this.caughtFish = fish;
+                    this.caughtFish.body.enable = false;
+                }
+            }
+
+            finishFishing() {
+                this.fishingState = 'idle';
+                this.hook.y = this.boat.y;
+
+                if (this.caughtFish) {
+                    this.score++;
+                    this.scoreText.setText('Catch: ' + this.score);
+                    this.showFloatingText(this.boat.x, this.boat.y - 80, '+1');
+                    this.sound.play('plusone');
+                    this.caughtFish.destroy();
+                    this.caughtFish = null;
+                }
+            }
+
+            spawnFish() {
+                // Debug Log
+                console.log("Spawning Fish...");
+
+                const yPos = Phaser.Math.Between(400, 650);
+                const isLeft = Phaser.Math.Between(0, 1) === 0;
+                let key, xPos, velocityX, direction;
+
+                if (isLeft) {
+                    const num = Phaser.Math.Between(1, 5);
+                    key = `l2rfish${num}`;
+                    // Start slightly visible to debug, then move back out if working. 
+                    // Actually, let's keep them just outside but check body.
+                    // User said "stuck at edges", so they probably see them.
+                    xPos = -80;
+                    velocityX = Phaser.Math.Between(150, 300);
+                    direction = 1;
+                } else {
+                    const num = Phaser.Math.Between(1, 5);
+                    key = `r2lfish${num}`;
+                    xPos = 1360;
+                    velocityX = Phaser.Math.Between(150, 300) * -1;
+                    direction = -1;
+                }
+
+                // Use create on group directly
+                const fish = this.fishes.create(xPos, yPos, key);
+
+                // Explicitly disable world bounds collision
+                fish.setCollideWorldBounds(false);
+                fish.body.allowGravity = false;
+                fish.body.velocity.x = velocityX; // Set directly on body
+
+                console.log(`Fish Spawned: ${key} at X:${xPos} V:${velocityX}`);
+
+                fish.setData('direction', direction);
+                fish.setScale(Phaser.Math.FloatBetween(0.8, 1.2));
+            }
+
+            spawnBubble() {
+                const size = Phaser.Math.Between(3, 15);
+                const x = Phaser.Math.Between(50, 1230);
+                const bubble = this.add.circle(x, 750, size, 0xffffff, 0.4);
+                bubble.speed = Phaser.Math.FloatBetween(2, 5);
+                bubble.offset = Phaser.Math.FloatBetween(0, 6.28);
+                this.bubbles.push(bubble);
+            }
+
+            showFloatingText(x, y, message) {
+                const text = this.add.text(x, y, message, {
+                    fontSize: '40px', fontFamily: 'Arial Black', fill: '#ffcc00',
+                    stroke: '#000', strokeThickness: 4
+                }).setOrigin(0.5);
+
+                this.tweens.add({
+                    targets: text, y: y - 80, alpha: 0, duration: 1000,
+                    onComplete: () => text.destroy()
+                });
+            }
+        }
+
+        // 6. WHACK A MOLE SCENE
+        class WhackAMoleScene extends Phaser.Scene {
+            constructor() { super({ key: 'WhackAMoleScene' }); }
+
+            create() {
+                // 1. Background
+                this.add.image(640, 360, 'grassland').setDisplaySize(1080, 720);
+
+                // 2. Assets (Using loaded images)
+                // Holes and Moles are sprites/images
+
+                // 3. Variables
+                this.score = 0;
+                this.timeLeft = 60;
+                this.isGameOver = false;
+                this.activeMoles = [];
+                this.holePositions = [
+                    { x: 340, y: 250 }, { x: 640, y: 250 }, { x: 940, y: 250 },
+                    { x: 340, y: 450 }, { x: 640, y: 450 }, { x: 940, y: 450 },
+                    { x: 340, y: 650 }, { x: 640, y: 650 }, { x: 940, y: 650 }
+                ];
+
+                // 4. Draw Holes
+                this.holePositions.forEach(pos => {
+                    this.add.image(pos.x, pos.y, 'molehole').setScale(0.5); // Scale down hole
+                });
+
+                // 5. UI
+                this.scoreText = this.add.text(50, 50, 'Score: 0', {
+                    fontSize: '48px', fontFamily: 'Arial Black', fill: '#ffffff', stroke: '#000000', strokeThickness: 6
+                });
+
+                this.timerText = this.add.text(1230, 50, 'Time: 60', {
+                    fontSize: '48px', fontFamily: 'Arial Black', fill: '#ffffff', stroke: '#000000', strokeThickness: 6
+                }).setOrigin(1, 0);
+
+                // Back Button
+                const backBtn = this.add.text(100, 120, 'EXIT', { fontSize: '24px', color: '#f00', backgroundColor: '#fff', padding: { x: 5, y: 5 } })
+                    .setOrigin(0.5)
+                    .setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => {
+                    this.input.setDefaultCursor('default');
+                    this.scene.start('MiniGameSelectScene');
+                });
+
+                // Custom Cursor
+                this.input.setDefaultCursor('none');
+                this.cursorSprite = this.add.image(0, 0, 'flyswatter').setDepth(1000).setScale(0.4);
+                this.cursorSprite.setOrigin(0, 0); // Top-left of the image (mesh tip) is the click point
+
+                this.input.on('pointermove', (pointer) => {
+                    this.cursorSprite.setPosition(pointer.x, pointer.y);
+                });
+
+                this.input.on('pointerdown', () => {
+                    this.tweens.add({
+                        targets: this.cursorSprite,
+                        angle: -30,
+                        duration: 50,
+                        yoyo: true
+                    });
+                });
+
+
+                // 6. Logic
+                this.time.addEvent({
+                    delay: 1000,
+                    callback: this.onTimerTick,
+                    callbackScope: this,
+                    loop: true
+                });
+
+                this.time.addEvent({
+                    delay: 800,
+                    callback: this.trySpawnMole,
+                    callbackScope: this,
+                    loop: true
+                });
+            }
+
+            onTimerTick() {
+                if (this.isGameOver) return;
+
+                this.timeLeft--;
+                this.timerText.setText('Time: ' + this.timeLeft);
+
+                if (this.timeLeft <= 0) {
+                    this.endGame();
+                }
+            }
+
+            trySpawnMole() {
+                if (this.isGameOver) return;
+                const index = Phaser.Math.Between(0, this.holePositions.length - 1);
+                if (this.activeMoles.includes(index)) return;
+                this.spawnMole(index);
+            }
+
+            spawnMole(index) {
+                const pos = this.holePositions[index];
+                // Move mole slightly down to sit "in" the hole visual.
+                // Origin (0.5, 1) means feet are at y.
+                // If hole y is 250, hole center is 250.
+                // We want mole feet slightly below center to look rooted.
+                const mole = this.add.sprite(pos.x, pos.y + 30, 'mole').setScale(0.5); // Scale match
+                mole.setInteractive();
+                // Removed manual hitArea to rely on texture bounds for accuracy
+                mole.setOrigin(0.5, 1);
+                mole.scaleY = 0; // Initialize for pop-up
+
+                this.activeMoles.push(index);
+
+                this.tweens.add({
+                    targets: mole,
+                    scaleY: 0.5, // Target scale (same as setScale X)
+                    duration: 200,
+                    ease: 'Back.easeOut',
+                    onComplete: () => {
+                        this.time.addEvent({
+                            delay: Phaser.Math.Between(500, 1500),
+                            callback: () => {
+                                if (!mole.active) return;
+                                this.tweens.add({
+                                    targets: mole,
+                                    scaleY: 0,
+                                    duration: 200,
+                                    ease: 'Back.easeIn',
+                                    onComplete: () => {
+                                        mole.destroy();
+                                        const idx = this.activeMoles.indexOf(index);
+                                        if (idx > -1) this.activeMoles.splice(idx, 1);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+
+                mole.on('pointerdown', () => {
+                    if (this.isGameOver) return;
+                    this.score += 10;
+                    this.scoreText.setText('Score: ' + this.score);
+                    this.sound.play('flyswat');
+                    mole.setTint(0xff0000);
+                    mole.removeInteractive();
+
+                    this.tweens.killTweensOf(mole);
+                    this.tweens.add({
+                        targets: mole,
+                        scaleY: 0.3,
+                        scaleX: 0.6,
+                        alpha: 0,
+                        duration: 100,
+                        onComplete: () => {
+                            mole.destroy();
+                            const idx = this.activeMoles.indexOf(index);
+                            if (idx > -1) this.activeMoles.splice(idx, 1);
+                        }
+                    });
+                });
+            }
+
+            endGame() {
+                this.isGameOver = true;
+                this.add.text(640, 360, 'GAME OVER\nFinal Score: ' + this.score, {
+                    fontSize: '64px', fontFamily: 'Arial Black', fill: '#ffff00', stroke: '#000', strokeThickness: 8, align: 'center'
+                }).setOrigin(0.5);
+
+                this.time.delayedCall(3000, () => {
+                    this.input.setDefaultCursor('default');
+                    this.scene.start('MiniGameSelectScene');
+                });
+            }
+        }
+
+        // 7. CAR GAME SCENE (Select)
+        class CarSelectScene extends Phaser.Scene {
+            constructor() { super({ key: 'CarSelectScene' }); }
+            create() {
+                this.add.rectangle(640, 360, 1280, 720, 0x000000);
+                this.add.text(640, 100, "SELECT YOUR CAR", { fontSize: '48px', color: '#fff', fontFamily: 'Arial Black' }).setOrigin(0.5);
+
+                const positions = [
+                    { x: 240, y: 360 }, { x: 440, y: 360 }, { x: 640, y: 360 }, { x: 840, y: 360 }, { x: 1040, y: 360 }
+                ];
+
+                for (let i = 1; i <= 5; i++) {
+                    const pos = positions[i - 1];
+                    const car = this.add.image(pos.x, pos.y, `car${i}`).setScale(0.05).setInteractive({ useHandCursor: true });
+
+                    // Add Number label
+                    this.add.text(pos.x, pos.y + 100, `CAR ${i}`, { fontSize: '24px', color: '#fff' }).setOrigin(0.5);
+
+                    car.on('pointerover', () => {
+                        this.tweens.add({ targets: car, scaleX: 0.2, scaleY: 0.2, duration: 100 });
+                    });
+                    car.on('pointerout', () => {
+                        this.tweens.add({ targets: car, scaleX: 0.05, scaleY: 0.05, duration: 100 });
+                    });
+                    car.on('pointerdown', () => {
+                        this.scene.start('CarGameScene', { carKey: `car${i}` });
+                    });
+                }
+
+                const backBtn = this.add.text(100, 50, 'BACK', { fontSize: '24px', color: '#f00' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => this.scene.start('MiniGameSelectScene'));
+            }
+        }
+
+        // 8. CAR GAME SCENE (Play)
+        class CarGameScene extends Phaser.Scene {
+            constructor() { super({ key: 'CarGameScene' }); }
+
+            init(data) {
+                this.selectedCar = data.carKey || 'car1';
+            }
+
+            create() {
+                // Background (Road)
+                // Center the road (800 width)
+                // We use tileSprite for scrolling
+                this.road = this.add.tileSprite(640, 360, 800, 720, 'road');
+                this.input.setDefaultCursor('none');
+
+                // Background Music
+                this.bgm = this.sound.add('carrace', { loop: true, volume: 0.5 });
+                this.bgm.play();
+                this.events.on('shutdown', () => { if (this.bgm) this.bgm.stop(); });
+
+                // Side Grass (Visual only)
+                this.add.rectangle(120, 360, 240, 720, 0x00cc00).setDepth(-10);
+                this.add.rectangle(1160, 360, 240, 720, 0x00cc00).setDepth(-10);
+
+                // Player Car
+                this.car = this.physics.add.sprite(640, 600, this.selectedCar).setScale(0.025);
+                this.car.setCollideWorldBounds(true);
+                // Constrain to road (Center 640, Width 800 -> 240 to 1040)
+                this.physics.world.setBounds(0, 0, 1280, 720);
+                this.car.setDepth(10);
+
+                // Input
+                this.input.on('pointermove', (pointer) => {
+                    // map pointer x directly to car x
+                    // Clamp to road boundaries
+                    const x = Phaser.Math.Clamp(pointer.x, 280, 1000);
+                    this.car.x = x;
+                });
+
+                // Obstacles Group
+                this.obstacles = this.physics.add.group();
+
+                // Spawn Timer
+                this.spawnEvent = this.time.addEvent({
+                    delay: 1000,
+                    callback: this.spawnObstacle,
+                    callbackScope: this,
+                    loop: true
+                });
+
+                // Score / Survival Timer
+                this.score = 0;
+                this.scoreText = this.add.text(50, 50, 'Score: 0', {
+                    fontSize: '32px', fontFamily: 'Arial Black', color: '#fff', stroke: '#000', strokeThickness: 4
+                });
+
+                // Lives System
+                this.lives = 3;
+                this.isInvulnerable = false;
+                this.livesText = this.add.text(1230, 50, `Lives: ${this.lives}`, {
+                    fontSize: '32px', fontFamily: 'Arial Black', color: '#0f0', stroke: '#000', strokeThickness: 4
+                }).setOrigin(1, 0);
+
+                this.scoreTimer = this.time.addEvent({
+                    delay: 100, // Score increases rapidly for survival
+                    callback: () => {
+                        this.score++;
+                        this.scoreText.setText('Score: ' + this.score);
+                    },
+                    loop: true
+                });
+
+                // Game Timer (100 Seconds)
+                this.timeLeft = 100;
+                this.timerText = this.add.text(640, 50, `Time: ${this.timeLeft}`, {
+                    fontSize: '32px', fontFamily: 'Arial Black', color: '#fff', stroke: '#000', strokeThickness: 4
+                }).setOrigin(0.5);
+
+                this.gameTimer = this.time.addEvent({
+                    delay: 1000,
+                    loop: true,
+                    callback: () => {
+                        this.timeLeft--;
+                        this.timerText.setText(`Time: ${this.timeLeft}`);
+                        if (this.timeLeft <= 0) {
+                            this.winGame();
+                        }
+                    }
+                });
+
+                // Road Scroll Speed
+                this.roadSpeed = 5;
+
+                // Collision
+                this.physics.add.overlap(this.car, this.obstacles, (car, obs) => {
+                    this.hitObstacle(car, obs);
+                }, null, this);
+
+                // Exit Button
+                const backBtn = this.add.text(100, 100, 'EXIT', { fontSize: '24px', color: '#f00', backgroundColor: '#fff', padding: { x: 5, y: 5 } })
+                    .setOrigin(0.5)
+                    .setInteractive({ useHandCursor: true });
+                backBtn.on('pointerdown', () => {
+                    this.scene.start('MiniGameSelectScene');
+                });
+            }
+
+            update() {
+                // Scroll Road
+                this.road.tilePositionY -= this.roadSpeed;
+
+                // Cleanup Obstacles
+                this.obstacles.getChildren().forEach(obs => {
+                    if (obs.y > 800) {
+                        obs.destroy();
+                    }
+                });
+            }
+
+            spawnObstacle() {
+                const laneWidth = 700; // slightly less than 800
+                const roadLeft = 290;
+                const x = Phaser.Math.Between(roadLeft, roadLeft + laneWidth);
+
+                const key = Math.random() > 0.5 ? 'obstacle1' : 'obstacle2';
+                const obs = this.obstacles.create(x, -50, key);
+                obs.setVelocityY(400); // Falling speed
+                obs.body.allowGravity = false;
+            }
+
+            hitObstacle(car, obstacle) {
+                if (this.isInvulnerable) return;
+
+                this.sound.play('carcrash');
+
+                this.lives--;
+                this.livesText.setText(`Lives: ${this.lives}`);
+
+                // Destroy the specific obstacle that hit us
+                obstacle.destroy();
+
+                if (this.lives <= 0) {
+                    this.physics.pause();
+                    this.spawnEvent.remove();
+                    this.scoreTimer.remove();
+                    if (this.gameTimer) this.gameTimer.remove();
+
+                    car.setTint(0xff0000);
+                    // this.sound.play('carcrash'); // Moved to trigger on every hit
+
+                    this.add.text(640, 360, 'CRASHED!', { fontSize: '64px', color: '#f00', fontFamily: 'Arial Black', stroke: '#fff', strokeThickness: 6 }).setOrigin(0.5);
+
+                    this.time.delayedCall(2000, () => {
+                        this.scene.start('MiniGameSelectScene');
+                    });
+                } else {
+                    // Invulnerability
+                    this.isInvulnerable = true;
+                    this.cameras.main.shake(100, 0.01);
+
+                    // Flash Effect
+                    this.tweens.add({
+                        targets: car,
+                        alpha: 0.2,
+                        duration: 100,
+                        yoyo: true,
+                        repeat: 5,
+                        onComplete: () => {
+                            car.setAlpha(1);
+                            this.isInvulnerable = false;
+                        }
+                    });
+                }
+            }
+
+            winGame() {
+                this.physics.pause();
+                this.spawnEvent.remove();
+                this.scoreTimer.remove();
+                if (this.gameTimer) this.gameTimer.remove();
+
+                this.add.text(640, 360, 'COURSE COMPLETE!', { fontSize: '64px', color: '#0f0', fontFamily: 'Arial Black', stroke: '#fff', strokeThickness: 6 }).setOrigin(0.5);
+
+                this.time.delayedCall(3000, () => {
+                    this.scene.start('MiniGameSelectScene');
+                });
+            }
+        }
+
+        // 5. MINI GAME SELECT (DEBUG)
+        class MiniGameSelectScene extends Phaser.Scene {
+            constructor() { super({ key: 'MiniGameSelectScene' }); }
+            create() {
+                // Stop Main Theme if playing
+                if (gameState.bgm && gameState.bgm.isPlaying) {
+                    gameState.bgm.stop();
+                }
+
+                this.add.rectangle(640, 360, 1280, 720, 0x000000);
+                this.add.text(640, 50, 'SECRET MINI GAME MENU', { fontSize: '40px', color: '#0f0' }).setOrigin(0.5);
+
+                const games = [
+                    { key: 'MiniGameScene', name: 'BOSS BATTLE' },
+                    { key: 'PestGameScene', name: 'PEST DEFENDER' },
+                    { key: 'BalloonPopScene', name: 'BALLOON POP' },
+                    { key: 'StarCollectorScene', name: 'STAR COLLECTOR' },
+                    { key: 'GhostScareScene', name: 'GHOST SCARE' },
+                    { key: 'FishingGameScene', name: 'FISHING GAME' },
+                    { key: 'WhackAMoleScene', name: 'WHACK A MOLE' },
+                    { key: 'CarSelectScene', name: 'CAR CHASE' }
+                ];
+
+                games.forEach((g, i) => {
+                    const btn = this.add.text(640, 150 + (i * 60), g.name, { fontSize: '28px', color: '#fff' })
+                        .setOrigin(0.5)
+                        .setInteractive({ useHandCursor: true });
+
+                    btn.on('pointerdown', () => this.scene.start(g.key));
+                });
+
+                const close = this.add.text(640, 650, 'BACK', { fontSize: '28px', color: '#f00' }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+                close.on('pointerdown', () => this.scene.start('MainMenuScene'));
+            }
+        }
+
+        // --- CONFIGURATION ---
+        const config = {
+            type: Phaser.AUTO,
+            width: 1280,
+            height: 720,
+            parent: 'game-container',
+            backgroundColor: '#222',
+            physics: {
+                default: 'arcade',
+                arcade: {
+                    gravity: { y: 0 }, // We manage gravity manually per sprite mostly
+                    debug: false
+                }
+            },
+            scene: [BootScene, MainMenuScene, ThemeSelectScene, DifficultySelectScene, GameScene, VictoryOverlayScene, MiniGameScene, PestGameScene, BalloonPopScene, StarCollectorScene, GhostScareScene, FishingGameScene, WhackAMoleScene, CarSelectScene, CarGameScene, MiniGameSelectScene]
+        };
+
+    </script>
+</body>
+
+</html>

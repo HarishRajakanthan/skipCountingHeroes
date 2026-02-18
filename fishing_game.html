@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fishing Minigame</title>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #000;
+        }
+
+        #game-container {
+            width: 100vw;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="game-container"></div>
+
+    <script>
+        const config = {
+            type: Phaser.AUTO,
+            width: 1280,
+            height: 720,
+            parent: 'game-container',
+            backgroundColor: '#006994',
+            scale: {
+                mode: Phaser.Scale.FIT,
+                autoCenter: Phaser.Scale.CENTER_BOTH
+            },
+            physics: {
+                default: 'arcade',
+                arcade: {
+                    gravity: { y: 0 },
+                    debug: false
+                }
+            },
+            scene: {
+                preload: preload,
+                create: create,
+                update: update
+            }
+        };
+
+        const game = new Phaser.Game(config);
+
+        let boat;
+        let hook;
+        let lineGraphics;
+        let fishingState = 'idle'; // 'idle', 'casting', 'reeling'
+        let fishes;
+        let bubbles = [];
+        let score = 0;
+        let scoreText;
+        let caughtFish = null;
+        let hookSpeed = 600;
+        let boatYPosition;
+
+        function preload() {
+            // Load assets from fishing folder
+            this.load.image('bg', 'fishing/fishingbg.png');
+            this.load.image('boat', 'fishing/boat (1).png'); // Using correct filename from list_dir
+
+            // Load 5 l2r fishes
+            for (let i = 1; i <= 5; i++) {
+                this.load.image(`l2rfish${i}`, `fishing/l2rfish${i}.png`);
+            }
+
+            // Load 5 r2l fishes
+            for (let i = 1; i <= 5; i++) {
+                this.load.image(`r2lfish${i}`, `fishing/r2lfish${i}.png`);
+            }
+        }
+
+        function create() {
+            // Background
+            const bg = this.add.image(640, 360, 'bg');
+            bg.setDisplaySize(1280, 720);
+
+            // Calculate positions
+            boatYPosition = 720 * 0.2; // 20% of screen height
+
+            // Draw line graphics
+            lineGraphics = this.add.graphics();
+
+            // Boat
+            boat = this.physics.add.image(640, boatYPosition, 'boat');
+            boat.setCollideWorldBounds(true);
+            boat.setDepth(10);
+
+            // Hook (invisible hitbox at tip of line)
+            hook = this.physics.add.image(boat.x, boatYPosition, null);
+            hook.setVisible(false);
+            hook.setSize(20, 20); // Slightly larger hitbox
+
+            // Fishes Group
+            fishes = this.physics.add.group();
+
+            // Bubbles Group (visual only)
+            bubbles = [];
+
+            // Score
+            scoreText = this.add.text(640, 50, 'Catch: 0', {
+                fontSize: '48px',
+                fontFamily: 'Arial Black',
+                fill: '#ffffff',
+                stroke: '#000000',
+                strokeThickness: 6
+            }).setOrigin(0.5).setDepth(20);
+
+            // Input
+            this.input.on('pointermove', function (pointer) {
+                if (fishingState === 'idle') {
+                    boat.x = pointer.x;
+                    // Clamp boat to screen
+                    boat.x = Phaser.Math.Clamp(boat.x, 100, 1180);
+                    hook.x = boat.x;
+                    hook.y = boat.y;
+                }
+            }, this);
+
+            this.input.on('pointerdown', function () {
+                if (fishingState === 'idle') {
+                    startFishing();
+                }
+            }, this);
+
+            // Collider for hook and fish
+            this.physics.add.overlap(hook, fishes, catchFish, null, this);
+
+            // Spawn fishes periodically
+            this.time.addEvent({
+                delay: 1200,
+                callback: spawnFish,
+                callbackScope: this,
+                loop: true
+            });
+
+            // Spawn bubbles periodically
+            this.time.addEvent({
+                delay: 300,
+                callback: spawnBubble,
+                callbackScope: this,
+                loop: true
+            });
+        }
+
+        function update(time, delta) {
+            // Draw Line and Hook
+            lineGraphics.clear();
+
+            // Draw Bubble updates
+            bubbles.forEach((b, index) => {
+                b.y -= b.speed;
+                b.x += Math.sin(time / 200 + b.offset) * 0.5;
+                if (b.y < -50) {
+                    b.destroy();
+                    bubbles.splice(index, 1);
+                }
+            });
+
+            if (fishingState !== 'idle') {
+                // Draw Line
+                lineGraphics.lineStyle(3, 0xffffff, 1);
+                lineGraphics.beginPath();
+                lineGraphics.moveTo(boat.x, boat.y);
+                lineGraphics.lineTo(hook.x, hook.y);
+                lineGraphics.strokePath();
+
+                // Draw Hook Shape (J) at the bottom
+                lineGraphics.lineStyle(3, 0xffd700, 1); // Gold hook
+                lineGraphics.beginPath();
+                // Simple J shape
+                const hx = hook.x;
+                const hy = hook.y;
+                lineGraphics.moveTo(hx, hy);
+                lineGraphics.lineTo(hx, hy + 15);
+                lineGraphics.arc(hx - 10, hy + 15, 10, 0, Phaser.Math.DegToRad(180), false);
+                lineGraphics.strokePath();
+            }
+
+            // Fishing Logic
+            if (fishingState === 'casting') {
+                hook.y += (hookSpeed * delta) / 1000;
+
+                // Check if hit bottom
+                if (hook.y >= 700) {
+                    reelIn();
+                }
+            } else if (fishingState === 'reeling') {
+                hook.y -= (hookSpeed * delta) / 1000;
+
+                // Sync caught fish position
+                if (caughtFish && caughtFish.active) {
+                    caughtFish.x = hook.x;
+                    caughtFish.y = hook.y + 20; // Fish dangles below hook
+                    caughtFish.setRotation(Math.PI / 2); // Keep fish vertical
+                }
+
+                // Check if back at boat
+                if (hook.y <= boat.y) {
+                    finishFishing(this);
+                }
+            }
+
+            // Fish Movement Cleanup
+            fishes.getChildren().forEach(fish => {
+                if (fish.active) {
+                    // Check bounds based on direction
+                    if ((fish.getData('direction') === 1 && fish.x > 1400) ||
+                        (fish.getData('direction') === -1 && fish.x < -150)) {
+                        fish.destroy();
+                    }
+                }
+            });
+        }
+
+        function startFishing() {
+            fishingState = 'casting';
+            hook.x = boat.x;
+            hook.y = boat.y;
+        }
+
+        function reelIn() {
+            fishingState = 'reeling';
+        }
+
+        function catchFish(hookSprite, fishSprite) {
+            if (fishingState === 'casting') {
+                // Determine if we can catch (only one at a time)
+                fishingState = 'reeling';
+                caughtFish = fishSprite;
+
+                // Disable physics for the fish so it doesn't move on its own
+                caughtFish.body.enable = false;
+            }
+        }
+
+        function finishFishing(scene) {
+            fishingState = 'idle';
+            hook.y = boat.y;
+
+            if (caughtFish) {
+                // Score update
+                score++;
+                scoreText.setText('Catch: ' + score);
+
+                // Show floating text
+                showFloatingText(scene, boat.x, boat.y - 80, '+1');
+
+                // Destroy fish
+                caughtFish.destroy();
+                caughtFish = null;
+            }
+        }
+
+        function spawnFish() {
+            // Screen Height 720. 50% below means y > 360.
+            const yPos = Phaser.Math.Between(400, 650);
+            const side = Phaser.Math.Between(0, 1); // 0 = left, 1 = right
+
+            let key, xPos, velocityX, direction;
+
+            if (side === 0) {
+                // Left to Right
+                const num = Phaser.Math.Between(1, 5);
+                key = `l2rfish${num}`;
+                xPos = -100;
+                velocityX = Phaser.Math.Between(150, 300);
+                direction = 1;
+            } else {
+                // Right to Left
+                const num = Phaser.Math.Between(1, 5);
+                key = `r2lfish${num}`;
+                xPos = 1380;
+                velocityX = Phaser.Math.Between(150, 300) * -1;
+                direction = -1;
+            }
+
+            const fish = this.physics.add.image(xPos, yPos, key);
+            fish.setVelocityX(velocityX);
+            fish.setData('direction', direction);
+
+            // Random scale variation for variety
+            const scale = Phaser.Math.FloatBetween(0.8, 1.2);
+            fish.setScale(scale);
+
+            fishes.add(fish);
+        }
+
+        function spawnBubble() {
+            const size = Phaser.Math.Between(3, 15);
+            const x = Phaser.Math.Between(50, 1230);
+            const bubble = this.add.circle(x, 750, size, 0xffffff, 0.4);
+            bubble.speed = Phaser.Math.FloatBetween(2, 5); // Faster bubbles
+            bubble.offset = Phaser.Math.FloatBetween(0, 6.28);
+            bubbles.push(bubble);
+        }
+
+        function showFloatingText(scene, x, y, message) {
+            const text = scene.add.text(x, y, message, {
+                fontSize: '40px',
+                fontFamily: 'Arial Black',
+                fill: '#ffcc00',
+                stroke: '#000', // yellow text with black border looks good
+                strokeThickness: 4
+            }).setOrigin(0.5);
+
+            scene.tweens.add({
+                targets: text,
+                y: y - 80,
+                alpha: 0,
+                duration: 1000,
+                ease: 'Power1',
+                onComplete: () => text.destroy()
+            });
+        }
+    </script>
+</body>
+
+</html>
